@@ -15,11 +15,12 @@ const (
 	defaultMaxChainNodes = 50000
 )
 
-// node kinds distinguish the three node populations the graph spans.
+// node kinds distinguish the node populations the graph spans.
 const (
-	kindInstance uint8 = iota // a regular instance (in HeapData.Objects)
-	kindArray                 // an object array (in HeapData.ArrayObjects)
-	kindStatic                // a synthetic static-field holder (class node)
+	kindInstance  uint8 = iota // a regular instance (in HeapData.Objects)
+	kindArray                  // an object array (in HeapData.ArrayObjects)
+	kindStatic                 // a synthetic static-field holder (class node)
+	kindPrimitive              // a primitive array (in HeapData.PrimArrays)
 )
 
 // Reference kinds classify classes descending from java.lang.ref.Reference.
@@ -63,7 +64,7 @@ type ReferenceGraph struct {
 
 	// Outgoing edges in CSR form. All edges are kept with their raw (possibly
 	// non-node) target id so the inspector renders fields faithfully — e.g. an
-	// instance's reference to a primitive-array backing store, which is not a node.
+	// instance's reference to a java.lang.Class object, which may not be a node.
 	outOff    []int32  // node index -> [start,end) into outTarget/outLabel
 	outTarget []uint64 // raw target object id per outgoing edge
 	outLabel  []int32  // label-table index per outgoing edge
@@ -182,9 +183,9 @@ func referenceKind(classes map[uint64]types.ClassInfo, id uint64) uint8 {
 // buildNodes collects the instance/array/static-holder ids into one dense,
 // id-sorted table. On an id collision across populations (e.g. a class object
 // that is also dumped as an instance) the highest-priority kind wins for class
-// and size attribution: instance > array > static.
+// and size attribution: instance > array > static > primitive.
 func (g *ReferenceGraph) buildNodes(h *HeapData) {
-	recs := make([]nodeRec, 0, len(h.Objects)+len(h.ArrayObjects)+len(h.StaticHolders))
+	recs := make([]nodeRec, 0, len(h.Objects)+len(h.ArrayObjects)+len(h.StaticHolders)+len(h.PrimArrays))
 	for _, o := range h.Objects {
 		recs = append(recs, nodeRec{o.ObjectId, o.ClassId, o.Size, kindInstance})
 	}
@@ -193,6 +194,9 @@ func (g *ReferenceGraph) buildNodes(h *HeapData) {
 	}
 	for _, o := range h.StaticHolders {
 		recs = append(recs, nodeRec{o.ObjectId, o.ClassId, o.Size, kindStatic})
+	}
+	for _, a := range h.PrimArrays {
+		recs = append(recs, nodeRec{a.ID, types.PrimitiveArrayClassID(a.Type), h.primArraySize(a), kindPrimitive})
 	}
 	// Sort by id, then by kind so the winning (lowest-kind) record for each id
 	// sorts first and dedup keeps it.
@@ -333,13 +337,13 @@ func (g *ReferenceGraph) strongInCount(i int32) int32 {
 }
 
 // buildLargest records, per class, the largest instance (by shallow size,
-// tie-broken by out-degree so a populated container beats an empty one). Only
-// real instances are eligible, matching the previous behavior.
+// tie-broken by out-degree so a populated container beats an empty one).
+// Arrays count; synthetic class nodes don't.
 func (g *ReferenceGraph) buildLargest() {
 	bestSize := make(map[uint64]int64)
 	bestDeg := make(map[uint64]int32)
 	for i := 0; i < len(g.ids); i++ {
-		if g.kinds[i] != kindInstance || g.classIdx[i] < 0 {
+		if g.kinds[i] == kindStatic || g.classIdx[i] < 0 {
 			continue
 		}
 		cid := g.classIDs[g.classIdx[i]]
@@ -587,11 +591,11 @@ type ChainStep struct {
 // RetentionChain walks incoming references from objID up to a terminal (an object
 // nothing points at) via shortest path, and returns the chain ordered root ->
 // leaf. maxDepth/maxNodes bound the breadth-first search; when they are hit, the
-// highest reached node becomes a best-effort root. Returns nil if objID is not a
-// real instance node.
+// highest reached node becomes a best-effort root. Returns nil if objID is not in
+// the heap.
 func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []ChainStep {
 	start, ok := g.nodeIndex(objID)
-	if !ok || g.kinds[start] != kindInstance {
+	if !ok {
 		return nil
 	}
 

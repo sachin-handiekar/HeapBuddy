@@ -175,8 +175,7 @@ function AnalyzePage() {
               <div className="flex items-start gap-2 text-xs text-muted-foreground">
                 <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[color:var(--accent-violet)]" />
                 <span>
-                  Tip: for faster uploads, compress the dump (
-                  <span className="font-mono text-foreground/80">.zip</span> /{" "}
+                  Tip: for faster uploads, gzip the dump (
                   <span className="font-mono text-foreground/80">.gz</span>) first.
                 </span>
               </div>
@@ -239,7 +238,7 @@ function FileDropzone({
   const handleFile = (f: File | undefined | null) => {
     if (!f) return;
     if (!isAcceptedFilename(f.name)) {
-      onError("Unsupported file format. Upload a .hprof, .bin, .zip, or .gz file.");
+      onError("Unsupported file format. Upload a .hprof, .bin, or .gz file.");
       return;
     }
     onError(null);
@@ -297,7 +296,7 @@ function FileDropzone({
       <input
         ref={inputRef}
         type="file"
-        accept=".hprof,.bin,.zip,.gz"
+        accept=".hprof,.bin,.gz"
         className="sr-only"
         onChange={(e) => handleFile(e.target.files?.[0])}
         disabled={disabled}
@@ -309,7 +308,7 @@ function FileDropzone({
         Drop a heap dump here, or <span className="text-[color:var(--accent-violet)]">browse</span>
       </div>
       <div className="mt-1.5 font-mono text-xs text-muted-foreground">
-        .hprof · .bin · .zip · .gz
+        .hprof · .bin · .gz
       </div>
     </div>
   );

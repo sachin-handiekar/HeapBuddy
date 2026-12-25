@@ -46,7 +46,7 @@ export function LeakSuspects({
       <div className="mb-6">
         <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">Leak Suspects</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Heuristically-detected objects retaining outsized portions of the heap.
+          Objects that exclusively keep a large share of the heap alive, from the dominator tree.
         </p>
       </div>
 
@@ -62,6 +62,9 @@ export function LeakSuspects({
             <AlertTriangle className="h-4 w-4" />
           </div>
           <div className="text-lg font-semibold">No leak suspects detected</div>
+          <p className="mt-2 text-sm text-muted-foreground">
+            No single object retains 10% of the heap, and no group of same-class objects 20%.
+          </p>
         </div>
       ) : (
         <div className="space-y-4">

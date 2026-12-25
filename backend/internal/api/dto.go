@@ -21,6 +21,10 @@ type HeapReportSummary struct {
 	LeakSuspects      int    `json:"leakSuspects"`
 	JVMVersion        string `json:"jvmVersion"`
 	WastedBytes       int64  `json:"wastedBytes"`
+	// ObjectLayout names the JVM object layout shallow sizes were computed with.
+	ObjectLayout string `json:"objectLayout"`
+	// Warnings explains why results may be incomplete; empty for a clean dump.
+	Warnings []string `json:"warnings"`
 }
 
 // HistogramEntry is one row of the class histogram.
@@ -31,9 +35,8 @@ type HistogramEntry struct {
 	RetainedBytes int64  `json:"retainedBytes"`
 }
 
-// DominatorEntry is a class-aggregated retained-size row. NOTE: in Phase 1 the
-// "retained" figure is the analyzer's reachable/shallow approximation, not a
-// true dominator-tree retained size (see docs/integration-analysis.md).
+// DominatorEntry is a class-aggregated retained-size row: what would be freed if
+// every instance of the class were removed.
 type DominatorEntry struct {
 	ClassName     string  `json:"className"`
 	RetainedBytes int64   `json:"retainedBytes"`
@@ -42,9 +45,8 @@ type DominatorEntry struct {
 	PercentOfHeap float64 `json:"percentOfHeap"`
 }
 
-// LeakSuspect is a single leak candidate. Phase 2 derives these heuristically
-// from the per-class memory breakdown (classes retaining an outsized share of
-// the heap); a true retention/dominator engine is still future work.
+// LeakSuspect is one object, or many objects of one class, that exclusively
+// keeps a large share of the heap alive according to the dominator tree.
 type LeakSuspect struct {
 	ID            string  `json:"id"`
 	Title         string  `json:"title"`
@@ -55,8 +57,7 @@ type LeakSuspect struct {
 	Description   string  `json:"description"`
 }
 
-// GcRootStep is one hop in a GC-root reference chain. Empty in Phase 2: building
-// real chains needs a reverse-reference graph, which is not implemented yet.
+// GcRootStep is one hop in a GC-root reference chain.
 type GcRootStep struct {
 	Label     string `json:"label"`
 	ClassName string `json:"className"`
@@ -65,8 +66,8 @@ type GcRootStep struct {
 }
 
 // LeakSuspectDetail is the expanded leak card shown on the Leak Suspects tab.
-// In Phase 2 RootChain is always empty (no reverse-reference graph) and
-// IdentityHash is unset (suspects are class-level, not per-object).
+// RootChain leads from a GC root to the accumulation point, which IdentityHash
+// identifies.
 type LeakSuspectDetail struct {
 	LeakSuspect
 	Problem           string       `json:"problem"`
@@ -194,9 +195,8 @@ type InspectorRefNode struct {
 	IsRoot        bool   `json:"isRoot,omitempty"`
 }
 
-// InspectorData backs GET /api/reports/:id/inspect. retainedBytes mirrors
-// shallowBytes (no dominator-based retained size yet) and statics is always
-// empty (the parser does not retain static field data).
+// InspectorData backs GET /api/reports/:id/inspect. Statics is always empty (the
+// parser does not retain primitive static field data).
 type InspectorData struct {
 	ClassName     string             `json:"className"`
 	IdentityHash  string             `json:"identityHash"`

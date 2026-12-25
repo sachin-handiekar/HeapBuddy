@@ -103,7 +103,7 @@ export class AnalyzeError extends Error {
   }
 }
 
-const ACCEPTED_EXT = [".hprof", ".bin", ".zip", ".gz"];
+const ACCEPTED_EXT = [".hprof", ".bin", ".gz"];
 
 export function isAcceptedFilename(name: string): boolean {
   const lower = name.toLowerCase();

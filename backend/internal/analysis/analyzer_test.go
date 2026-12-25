@@ -94,64 +94,39 @@ func TestEndToEnd_AnalyzeAll(t *testing.T) {
 
 	// Build HeapData from parsed stats
 	heapData := &HeapData{
-		Objects:    make(map[uint64]*Object),
-		Strings:    stats.StringValues,
-		Classes:    make(map[uint64]types.ClassInfo),
-		References: make([]types.Reference, 0),
-		Threads:    make(map[uint64]types.ThreadInfo),
+		Objects:         stats.Objects,
+		ArrayObjects:    stats.ObjectArrays,
+		StaticHolders:   stats.StaticHolders,
+		PrimArrays:      stats.PrimArrays,
+		GCRoots:         stats.GCRoots,
+		Strings:         stats.StringValues,
+		StringBacking:   stats.StringBacking,
+		CollectionSizes: stats.CollectionSizes,
+		ThreadRoots:     stats.ThreadRoots,
+		Layout:          stats.Layout,
+		Classes:         make(map[uint64]types.ClassInfo),
 	}
 	for id, info := range stats.Classes {
 		heapData.Classes[id] = *info
 	}
-	for id, obj := range stats.Objects {
-		heapData.Objects[id] = obj // parser already yields *types.Object; share it
-	}
 
 	analyzer := NewAnalyzer(heapData)
 
-	t.Run("AnalyzeStrings", func(t *testing.T) {
-		result, err := analyzer.AnalyzeStrings()
-		if err != nil {
-			t.Fatalf("AnalyzeStrings failed: %v", err)
-		}
-		if result == nil {
-			t.Fatal("AnalyzeStrings returned nil")
-		}
-		if result.UniqueStrings < 0 {
-			t.Errorf("UniqueStrings should be >= 0, got %d", result.UniqueStrings)
-		}
-		t.Logf("Strings: %d unique, %d wasted bytes, %d duplicate groups",
-			result.UniqueStrings, result.TotalWastedBytes, len(result.Duplicates))
-	})
-
-	t.Run("AnalyzeCollections", func(t *testing.T) {
-		result, err := analyzer.AnalyzeCollections()
-		if err != nil {
-			t.Fatalf("AnalyzeCollections failed: %v", err)
-		}
-		if result == nil {
-			t.Fatal("AnalyzeCollections returned nil")
-		}
-		t.Logf("Collections: %d found", len(result))
-	})
-
 	t.Run("AnalyzeThreads", func(t *testing.T) {
-		result, err := analyzer.AnalyzeThreads()
-		if err != nil {
-			t.Fatalf("AnalyzeThreads failed: %v", err)
+		threads := analyzer.AnalyzeThreads()
+		if len(threads) == 0 {
+			t.Fatal("expected live threads")
 		}
-		if result == nil {
-			t.Fatal("AnalyzeThreads returned nil")
+		names := map[string]bool{}
+		for _, th := range threads {
+			names[th.ThreadName] = true
+			if th.RetainedSize <= 0 {
+				t.Errorf("thread %q retains %d bytes", th.ThreadName, th.RetainedSize)
+			}
 		}
-		if result.TotalThreads < 0 {
-			t.Errorf("TotalThreads should be >= 0, got %d", result.TotalThreads)
+		if !names["main"] {
+			t.Errorf("no thread named main in %v", names)
 		}
-		if result.ActiveThreads > result.TotalThreads {
-			t.Errorf("ActiveThreads (%d) > TotalThreads (%d)",
-				result.ActiveThreads, result.TotalThreads)
-		}
-		t.Logf("Threads: %d total, %d active, %d daemon",
-			result.TotalThreads, result.ActiveThreads, result.DaemonThreads)
 	})
 
 	t.Run("FindRetentionChains", func(t *testing.T) {

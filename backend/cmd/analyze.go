@@ -10,20 +10,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
-	"github.com/sachin-handiekar/HeapBuddy/internal/parser"
 	"github.com/sachin-handiekar/HeapBuddy/internal/pipeline"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
 var (
-	showStringsDetail  bool
-	analyzeStrings     bool
 	analyzeCollections bool
 	analyzeThreads     bool
-	showThreads        bool
-	findLeaks          bool
 	maxChainLength     int
-	minLoadFactor      float64
 	debug              bool
 	generateJSON       bool
 	maxClasses         int
@@ -82,31 +76,16 @@ Example:
 			return fmt.Errorf("%q is a directory, expected a .hprof file", filename)
 		}
 
-		// Parse heap dump.
-		p, err := parser.NewParser(filename)
-		if err != nil {
-			return fmt.Errorf("creating parser: %w", err)
-		}
-		defer p.Close()
-
-		if debug {
-			p.SetDebug(true)
-		}
-
 		logf("Analyzing heap dump: %s (%s)\n", filename, formatBytes(fileInfo.Size()))
-		logf("Parsing HPROF file...\n")
-		stats, err := p.Parse()
+		res, err := pipeline.Analyze(filename, debug)
 		if err != nil {
-			return fmt.Errorf("parsing heap dump: %w", err)
+			return err
 		}
-		logf("Parse complete.\n")
-
-		// Build HeapData and run the full JXRay-style analysis.
-		heapData := pipeline.BuildHeapData(stats)
-		logf("Running analysis...\n")
-		analyzer := analysis.NewAnalyzer(heapData)
-		fullReport := analyzer.RunFullAnalysis()
+		stats, fullReport, analyzer := res.Stats, res.Report, res.Analyzer
 		logf("Analysis complete.\n")
+		for _, w := range stats.Warnings {
+			logf("WARNING: %s\n", w)
+		}
 
 		// JSON output mode: emit only the machine-readable report on stdout.
 		if generateJSON {
@@ -131,7 +110,17 @@ Example:
 			fmt.Printf("  String Objects:   %s (%s)\n", formatCount(float64(stats.JavaStringCount)), formatBytes(stats.JavaStringBytes))
 		}
 		fmt.Printf("  GC Roots:         %d\n", stats.GCRootCount)
-		fmt.Printf("  ClassLoaders:     %d\n", stats.ClassLoaderCount)
+		fmt.Printf("  Threads:          %d\n", len(stats.ThreadRoots))
+		if v := stats.SystemProps["java.runtime.version"]; v != "" {
+			fmt.Printf("  JVM:              %s\n", v)
+		}
+		verified := "assumed"
+		if stats.Layout.Verified {
+			verified = "verified from object addresses"
+		}
+		fmt.Printf("  Object Layout:    %s (%s)\n", stats.Layout.Name, verified)
+
+		printLeakSuspects(fullReport.LeakSuspects, analyzer)
 
 		// Print ranked top issues with reclaimable-overhead headline.
 		if ti := fullReport.TopIssues; ti != nil && len(ti.Issues) > 0 {
@@ -316,100 +305,15 @@ Example:
 			}
 		}
 
-		// Legacy opt-in analysis (kept for backward compatibility).
-		if analyzeStrings {
-			stringAnalysis, err := analyzer.AnalyzeStrings()
-			if err != nil {
-				return fmt.Errorf("analyzing strings: %w", err)
-			}
-			totalStrings := stats.StringCount
-			duplicateStrings := totalStrings - int64(stringAnalysis.UniqueStrings)
-
-			fmt.Printf("\n  Legacy String Analysis:\n")
-			fmt.Printf("  Total Strings: %s\n", formatCount(float64(totalStrings)))
-			fmt.Printf("  Unique Strings: %s\n", formatCount(float64(stringAnalysis.UniqueStrings)))
-			fmt.Printf("  Duplicate Strings: %s\n", formatCount(float64(duplicateStrings)))
-			fmt.Printf("  Total Memory: %s\n", formatBytes(stats.StringBytes))
-			fmt.Printf("  Wasted Memory: %s\n", formatBytes(stringAnalysis.TotalWastedBytes))
-
-			if showStringsDetail {
-				fmt.Printf("\n  Top Duplicated Strings:\n")
-				printTopDuplicates(stringAnalysis.Duplicates, maxDuplicates)
-			}
-		}
-
 		if analyzeCollections {
-			collectionStats, err := analyzer.AnalyzeCollections()
-			if err != nil {
-				return fmt.Errorf("analyzing collections: %w", err)
-			}
-			printCollectionStats(collectionStats)
+			printCollectionWaste(fullReport.CollectionWaste)
 		}
-
 		if analyzeThreads {
-			threadAnalysis, err := analyzer.AnalyzeThreads()
-			if err != nil {
-				return fmt.Errorf("analyzing threads: %w", err)
-			}
-			fmt.Printf("\nThread Analysis:\n")
-			fmt.Printf("────────────────────────────────────────\n")
-			fmt.Printf("Total Threads: %d\n", threadAnalysis.TotalThreads)
-			fmt.Printf("Active Threads: %d\n", threadAnalysis.ActiveThreads)
-			fmt.Printf("Daemon Threads: %d\n", threadAnalysis.DaemonThreads)
-			fmt.Printf("Total Stack Size: %s\n", formatCount(float64(threadAnalysis.TotalStackSize)))
-			fmt.Printf("Total Retained Memory: %s\n", formatCount(float64(threadAnalysis.TotalRetained)))
-
-			if showThreads && len(threadAnalysis.Threads) > 0 {
-				fmt.Printf("\nDetailed Thread Information:\n")
-				fmt.Printf("────────────────────────────────────────\n")
-
-				type threadEntry struct {
-					id   uint64
-					info *types.ThreadInfo
-				}
-				threads := make([]threadEntry, 0, len(threadAnalysis.Threads))
-				for id, info := range threadAnalysis.Threads {
-					threads = append(threads, threadEntry{id, info})
-				}
-				sort.Slice(threads, func(i, j int) bool {
-					return threads[i].info.RetainedSize > threads[j].info.RetainedSize
-				})
-
-				for _, t := range threads {
-					info := t.info
-					fmt.Printf("\nThread: %s (ID: 0x%x)\n", info.ThreadName, info.ThreadId)
-					fmt.Printf("  State: %-12s  Group: %s\n", info.ThreadState, info.ThreadGroup)
-					fmt.Printf("  Stack Size: %-10s  Retained: %s\n",
-						formatCount(float64(info.StackSize)),
-						formatCount(float64(info.RetainedSize)))
-					fmt.Printf("  Properties: %s%s\n",
-						map[bool]string{true: "Daemon ", false: ""}[info.Daemon],
-						map[bool]string{true: "Active", false: "Inactive"}[info.IsAlive])
-					if len(info.LocalObjects) > 0 {
-						fmt.Printf("  Local Objects: %d\n", len(info.LocalObjects))
-					}
-				}
-			}
-		}
-
-		if findLeaks {
-			leakCandidates := findLeakCandidates(heapData)
-			chains, err := analyzer.FindRetentionChains(leakCandidates, maxChainLength)
-			if err != nil {
-				return fmt.Errorf("finding retention chains: %w", err)
-			}
-			fmt.Printf("\nPotential Memory Leaks:\n")
-			for _, chain := range chains {
-				fmt.Printf("\nObject: 0x%x\n", chain.TargetObjectId)
-				fmt.Printf("Retained Memory: %s\n", formatBytes(chain.TotalSize))
-				fmt.Printf("Reference Chain:\n")
-				for _, ref := range chain.Path {
-					if classInfo, ok := stats.Classes[ref.SourceId]; ok {
-						fmt.Printf("  -> %s (0x%x)\n", classInfo.ClassName, ref.SourceId)
-					} else {
-						fmt.Printf("  -> Unknown (0x%x)\n", ref.SourceId)
-					}
-				}
+			fmt.Printf("\n═══════════════════════════════════════════════════════════════════\n")
+			fmt.Printf("  THREADS (by retained size)\n")
+			fmt.Printf("═══════════════════════════════════════════════════════════════════\n")
+			for _, t := range analyzer.AnalyzeThreads() {
+				fmt.Printf("  %-50s %12s  %s @0x%x\n", fmt.Sprintf("%q", t.ThreadName), formatBytes(t.RetainedSize), t.ClassName, t.ThreadId)
 			}
 		}
 
@@ -420,66 +324,68 @@ Example:
 func init() {
 	rootCmd.AddCommand(analyzeCmd)
 
-	analyzeCmd.Flags().BoolVar(&analyzeStrings, "analyze-strings", false, "Analyze string duplicates (legacy)")
-	analyzeCmd.Flags().BoolVar(&showStringsDetail, "show-strings-detail", false, "Show detailed string analysis")
-	analyzeCmd.Flags().BoolVar(&analyzeCollections, "analyze-collections", false, "Analyze collection usage (legacy)")
-	analyzeCmd.Flags().BoolVar(&analyzeThreads, "analyze-threads", false, "Analyze thread memory usage")
-	analyzeCmd.Flags().BoolVar(&showThreads, "show-threads", false, "Show detailed thread analysis")
-	analyzeCmd.Flags().BoolVar(&findLeaks, "find-leaks", false, "Find potential memory leaks")
-	analyzeCmd.Flags().IntVar(&maxChainLength, "max-chain", 10, "Maximum length of reference chains")
-	analyzeCmd.Flags().Float64Var(&minLoadFactor, "min-load-factor", 0.25, "Minimum collection load factor")
+	analyzeCmd.Flags().BoolVar(&analyzeCollections, "analyze-collections", false, "List the collections that waste the most memory")
+	analyzeCmd.Flags().BoolVar(&analyzeThreads, "analyze-threads", false, "List threads by retained size")
+	analyzeCmd.Flags().IntVar(&maxChainLength, "max-chain", 25, "Maximum length of the reference chains shown for leak suspects")
 	analyzeCmd.Flags().BoolVar(&debug, "debug", false, "Enable debug logging")
 	analyzeCmd.Flags().BoolVar(&generateJSON, "json", false, "Output analysis results as JSON")
 	analyzeCmd.Flags().IntVar(&maxClasses, "max-classes", 10, "Maximum number of classes to display")
 	analyzeCmd.Flags().IntVar(&maxDuplicates, "max-duplicates", 10, "Maximum number of duplicates to display")
+
+	// Accepted so existing scripts keep working: these results are now always
+	// part of the report, or (the load factor) never had an effect.
+	for _, name := range []string{"analyze-strings", "show-strings-detail", "show-threads", "find-leaks"} {
+		analyzeCmd.Flags().Bool(name, false, "")
+		_ = analyzeCmd.Flags().MarkDeprecated(name, "it no longer has any effect")
+	}
+	analyzeCmd.Flags().Float64("min-load-factor", 0, "")
+	_ = analyzeCmd.Flags().MarkDeprecated("min-load-factor", "it no longer has any effect")
 }
 
-func printTopDuplicates(duplicates map[string][]types.StringInstance, topN int) {
-	type duplicateEntry struct {
-		value     string
-		instances []types.StringInstance
+func printLeakSuspects(suspects []types.LeakSuspect, analyzer *analysis.MemoryAnalyzer) {
+	fmt.Printf("\n═══════════════════════════════════════════════════════════════════\n")
+	fmt.Printf("  LEAK SUSPECTS\n")
+	fmt.Printf("═══════════════════════════════════════════════════════════════════\n")
+	if len(suspects) == 0 {
+		fmt.Printf("  None: no object or class exclusively retains a large share of the heap.\n")
+		return
 	}
-	var entries []duplicateEntry
-	for str, insts := range duplicates {
-		entries = append(entries, duplicateEntry{
-			value:     str,
-			instances: insts,
-		})
+	for i, s := range suspects {
+		who := s.ClassName
+		switch {
+		case s.IsClass:
+			who = "static fields of " + who
+		case s.Count > 1:
+			who = fmt.Sprintf("%d x %s", s.Count, who)
+		}
+		fmt.Printf("  %d. %s retains %s (%.1f%% of heap)\n", i+1, who, formatBytes(s.RetainedBytes), s.Percent)
+		if s.AccumulationID != s.ObjectID {
+			fmt.Printf("     accumulates in %s @0x%x (%s, %d direct children)\n",
+				s.AccumulationClass, s.AccumulationID, formatBytes(s.AccumulationRetained), s.AccumulationChildren)
+		}
+		for _, step := range analyzer.Graph().RetentionChain(s.AccumulationID, maxChainLength, 50000) {
+			note := ""
+			if step.RootType != "" {
+				note = " (GC root: " + step.RootType + ")"
+			}
+			field := step.Field
+			if field != "" && !strings.HasPrefix(field, "[") {
+				field = "." + field
+			}
+			fmt.Printf("       %s%s%s\n", step.ClassName, field, note)
+		}
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return len(entries[i].instances) > len(entries[j].instances)
-	})
-	for i, entry := range entries {
-		if i >= topN {
+}
+
+func printCollectionWaste(r *types.CollectionWasteReport) {
+	const maxRows = 20
+	fmt.Printf("\n  %-45s %-10s %9s %9s %12s\n", "Collection", "Problem", "Elements", "Capacity", "Wasted")
+	fmt.Printf("  %s\n", strings.Repeat("─", 89))
+	for i, c := range r.Collections {
+		if i >= maxRows {
+			fmt.Printf("  ... and %d more\n", len(r.Collections)-maxRows)
 			break
 		}
-		fmt.Printf("%s: %d instances, total size: %s\n",
-			entry.value,
-			len(entry.instances),
-			formatCount(float64(len(entry.instances)*int(entry.instances[0].Size))))
+		fmt.Printf("  %-45s %-10s %9d %9d %12s\n", c.ClassName, c.WasteType, c.Used, c.Capacity, formatBytes(c.WastedBytes))
 	}
-}
-
-func printCollectionStats(stats map[uint64]*types.CollectionStats) {
-	fmt.Printf("\nCollection Analysis:\n")
-	for _, stat := range stats {
-		fmt.Printf("\nCollection: %s (ID: 0x%x)\n", stat.ClassName, stat.ObjectId)
-		fmt.Printf("  Elements: %d/%d\n", stat.ElementCount, stat.Capacity)
-		fmt.Printf("  Load Factor: %.2f\n", stat.LoadFactor)
-		fmt.Printf("  Wasted Space: %s\n", formatCount(float64(stat.WastedSpace)))
-		fmt.Printf("  Empty: %v\n", stat.IsEmpty)
-		fmt.Printf("  Oversized: %v\n", stat.IsOversized)
-	}
-}
-
-func findLeakCandidates(heapData *analysis.HeapData) []uint64 {
-	candidates := make([]uint64, 0)
-	threshold := int64(1024 * 1024) // 1MB
-
-	for objId, obj := range heapData.Objects {
-		if obj.Size > threshold {
-			candidates = append(candidates, objId)
-		}
-	}
-	return candidates
 }

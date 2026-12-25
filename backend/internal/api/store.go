@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
+	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
 // Bundle is everything computed for one analyzed dump, served across the report
@@ -27,12 +28,12 @@ type Bundle struct {
 	Wasted *WastedDetail
 
 	// Inputs retained so the interactive views can be built on demand.
-	dumpPath  string        // the analyzed dump, kept until eviction (see cleanup)
-	cleanup   func()        // removes dumpPath if the store owns it; nil otherwise
-	graphPath string        // serialized graph cache (see SetGraphFile); "" = none
-	debug     bool          // parser debug flag for lazy re-parses
-	totalHeap int64         // heap size, for dominator percentages
-	suspects  []LeakSuspect // leak-suspect list (cheap, from aggregates)
+	dumpPath  string              // the analyzed dump, kept until eviction (see cleanup)
+	cleanup   func()              // removes dumpPath if the store owns it; nil otherwise
+	graphPath string              // serialized graph cache (see SetGraphFile); "" = none
+	debug     bool                // parser debug flag for lazy re-parses
+	totalHeap int64               // heap size, for dominator percentages
+	suspects  []types.LeakSuspect // expanded into leak cards on demand
 
 	// buildGate, when set, is consulted before a lazy dump re-parse. It returns
 	// a release func on success, or an error (typically ErrServerBusy) when the
@@ -174,9 +175,10 @@ func (s *Store) evictLocked() {
 	}
 }
 
-// newID returns a short, URL-safe, unguessable report id (e.g. "rpt_9f3a2b1c").
+// newID returns a short, URL-safe, unguessable report id (e.g. "rpt_9f3a…"). The id is
+// the only thing protecting a report, so it carries 128 bits.
 func newID() string {
-	var b [4]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand failure is effectively impossible; fall back to time.
 		return "rpt_" + hex.EncodeToString([]byte(time.Now().Format("150405")))

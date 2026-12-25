@@ -14,6 +14,10 @@ export interface HeapReportSummary {
   leakSuspects: number;
   jvmVersion: string;
   wastedBytes: number;
+  /** JVM object layout the shallow sizes were computed with. */
+  objectLayout: string;
+  /** Why results may be incomplete (e.g. a truncated dump); empty when clean. */
+  warnings: string[];
 }
 
 export interface DominatorEntry {
@@ -99,6 +103,8 @@ export const mockReportSummary: HeapReportSummary = {
   leakSuspects: 3,
   jvmVersion: "OpenJDK 21.0.3+9 (Temurin)",
   wastedBytes: 87_456_000,
+  objectLayout: "64-bit, compressed oops",
+  warnings: [],
 };
 
 export const mockDominators: DominatorEntry[] = [

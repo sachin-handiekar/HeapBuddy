@@ -25,7 +25,12 @@ func BuildHeapData(stats *parser.HeapStats) *analysis.HeapData {
 		Strings:       stats.StringValues,
 		Classes:       make(map[uint64]types.ClassInfo, len(stats.Classes)),
 		References:    make([]types.Reference, 0),
-		Threads:       make(map[uint64]types.ThreadInfo),
+
+		PrimArrays:      stats.PrimArrays,
+		StringBacking:   stats.StringBacking,
+		CollectionSizes: stats.CollectionSizes,
+		ThreadRoots:     stats.ThreadRoots,
+		Layout:          stats.Layout,
 
 		SparseArrayCount:  stats.SparseArrayCount,
 		SparseArrayBytes:  stats.SparseArrayBytes,
@@ -41,39 +46,45 @@ func BuildHeapData(stats *parser.HeapStats) *analysis.HeapData {
 	return heapData
 }
 
-// AnalyzeFile parses an HPROF file at path and runs the full analysis, returning
-// the parse statistics and the combined report. It is the single entry point
-// used by both `heapbuddy analyze` and `heapbuddy serve`.
-func AnalyzeFile(path string, debug bool) (*parser.HeapStats, *types.FullAnalysisReport, error) {
-	stats, _, report, err := parseAndAnalyze(path, debug)
-	return stats, report, err
+// Result is everything one analysis pass produces.
+type Result struct {
+	Stats    *parser.HeapStats
+	Report   *types.FullAnalysisReport
+	Analyzer *analysis.MemoryAnalyzer // for follow-up queries; holds the whole heap
 }
 
-// AnalyzeFileWithGraph is like AnalyzeFile but also returns a reverse-reference
-// graph over the heap, used by the JSON API to explain object retention (leak
-// chains, and later the object inspector). It is a separate entry point so the
-// HTML report path, which doesn't need the graph, doesn't pay to build it.
-func AnalyzeFileWithGraph(path string, debug bool) (*parser.HeapStats, *types.FullAnalysisReport, *analysis.ReferenceGraph, error) {
-	stats, heapData, report, err := parseAndAnalyze(path, debug)
+// Analyze parses the dump once and runs the full analysis. It is the single
+// analysis path behind both `heapbuddy analyze` and `heapbuddy serve`.
+func Analyze(path string, debug bool) (*Result, error) {
+	stats, err := parse(path, debug)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	return stats, report, analysis.NewReferenceGraph(heapData), nil
+	analyzer := analysis.NewAnalyzer(BuildHeapData(stats))
+	return &Result{Stats: stats, Report: analyzer.RunFullAnalysis(), Analyzer: analyzer}, nil
+}
+
+// AnalyzeFile is Analyze for callers that need only the statistics and report,
+// letting the heap itself be collected.
+func AnalyzeFile(path string, debug bool) (*parser.HeapStats, *types.FullAnalysisReport, error) {
+	res, err := Analyze(path, debug)
+	if err != nil {
+		return nil, nil, err
+	}
+	return res.Stats, res.Report, nil
 }
 
 // AnalyzeFileCachingGraph is AnalyzeFile plus the Phase 2b graph cache: while
-// the parsed object maps are still alive it builds the compact reference graph
-// and serializes it to graphPath, so the interactive views can later be served
+// the reference graph built for the analysis is still alive it serializes it to graphPath, so the interactive views can later be served
 // from a fast mmap load (analysis.LoadGraphFile) instead of a full re-parse.
 // A cache-write failure is reported separately (cacheErr) and does not fail the
 // analysis — the caller keeps the re-parse fallback.
 func AnalyzeFileCachingGraph(path, graphPath string, debug bool) (stats *parser.HeapStats, report *types.FullAnalysisReport, cacheErr error, err error) {
-	stats, heapData, report, err := parseAndAnalyze(path, debug)
+	res, err := Analyze(path, debug)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	cacheErr = analysis.NewReferenceGraph(heapData).WriteFile(graphPath)
-	return stats, report, cacheErr, nil
+	return res.Stats, res.Report, res.Analyzer.Graph().WriteFile(graphPath), nil
 }
 
 // LoadGraph parses the dump at path and builds only the reverse-reference graph,
@@ -83,44 +94,24 @@ func AnalyzeFileCachingGraph(path, graphPath string, debug bool) (stats *parser.
 // user only skims (summary + waste) never pays for — or holds in memory — the
 // full object graph.
 func LoadGraph(path string, debug bool) (*analysis.ReferenceGraph, error) {
+	stats, err := parse(path, debug)
+	if err != nil {
+		return nil, err
+	}
+	return analysis.NewReferenceGraph(BuildHeapData(stats)), nil
+}
+
+func parse(path string, debug bool) (*parser.HeapStats, error) {
 	p, err := parser.NewParser(path)
 	if err != nil {
 		return nil, fmt.Errorf("creating parser: %w", err)
 	}
 	defer p.Close()
-
-	if debug {
-		p.SetDebug(true)
-	}
+	p.SetDebug(debug)
 
 	stats, err := p.Parse()
 	if err != nil {
 		return nil, fmt.Errorf("parsing heap dump: %w", err)
 	}
-	return analysis.NewReferenceGraph(BuildHeapData(stats)), nil
-}
-
-// parseAndAnalyze parses the dump once and runs the full analysis, returning the
-// shared HeapData so callers can build extra indexes (e.g. the reference graph)
-// without re-parsing.
-func parseAndAnalyze(path string, debug bool) (*parser.HeapStats, *analysis.HeapData, *types.FullAnalysisReport, error) {
-	p, err := parser.NewParser(path)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("creating parser: %w", err)
-	}
-	defer p.Close()
-
-	if debug {
-		p.SetDebug(true)
-	}
-
-	stats, err := p.Parse()
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("parsing heap dump: %w", err)
-	}
-
-	heapData := BuildHeapData(stats)
-	report := analysis.NewAnalyzer(heapData).RunFullAnalysis()
-
-	return stats, heapData, report, nil
+	return stats, nil
 }

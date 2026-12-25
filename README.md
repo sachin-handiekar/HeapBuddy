@@ -43,11 +43,11 @@ The web report has seven sections, all backed by real analysis of your dump:
 | Section | What it shows |
 |---|---|
 | **Overview** | Heap size, live objects, classes, GC roots, wasted memory, leak-suspect count, top consumers, and a class breakdown |
-| **Leak Suspects** | Classes retaining an outsized share of the heap, each with a GC-root reference chain and an accumulation point |
+| **Leak Suspects** | Objects (or groups of same-class objects) that exclusively keep a large share of the heap alive, each with its accumulation point and a GC-root reference chain |
 | **Dominator Tree** | Objects ranked by **true retained size** (what would be freed if collected), lazily expandable, with per-node share of heap |
 | **Class Histogram** | Per-class instance counts, shallow size, and class-aggregated retained size |
 | **Object Inspector** | Drill into a class/instance: its object fields plus incoming ("who keeps this alive") and outgoing references, navigable |
-| **Duplicates & Wasted** | Duplicate strings, inefficient collections, boxed primitives, duplicate arrays |
+| **Duplicates & Wasted** | Duplicate strings, empty and oversized collections (measured from element counts), boxed primitives, duplicate arrays |
 | **OQL Console** | Query the heap with a SQL-like language (see [OQL](#oql)) |
 
 The **Dominator Tree** and **OQL Console** are **opt-in** — enable them with
@@ -156,7 +156,7 @@ demo mode).
 heapbuddy analyze heap.hprof
 ```
 
-Produces a console summary.
+Produces a console summary. Gzipped dumps (`.hprof.gz`) are read directly.
 
 ```bash
 heapbuddy analyze --json heap.hprof | jq .    # machine-readable JSON on stdout
@@ -170,10 +170,9 @@ failure makes it CI-safe.
 | `--json` | `false` | Emit analysis as JSON on stdout |
 | `--max-classes` | `10` | Classes shown in the histogram |
 | `--max-duplicates` | `10` | Duplicate string groups shown |
-| `--analyze-threads` | `false` | Analyze thread memory usage |
-| `--show-threads` | `false` | Show detailed thread information |
-| `--find-leaks` | `false` | Retention chains for large objects (uses the reference graph) |
-| `--max-chain` | `10` | Max reference-chain length |
+| `--analyze-threads` | `false` | List threads by retained size |
+| `--analyze-collections` | `false` | List the collections wasting the most memory |
+| `--max-chain` | `25` | Max reference-chain length shown for leak suspects |
 | `--debug` | `false` | Verbose parser/diagnostic logging |
 
 ### Run the web server
@@ -417,7 +416,20 @@ cd frontend && npx tsc --noEmit
 
 ---
 
+## Accuracy
+
+HPROF files don't record object sizes, so HeapBuddy works out the JVM's object
+layout (header size, compressed or full-width references) and derives them. On
+HotSpot dumps the layout is verified against the dump itself: object ids are heap
+addresses, so a wrong layout would make neighbouring objects overlap. The CLI
+says whether the layout was verified or assumed. A truncated or damaged dump
+still produces a report, marked as possibly incomplete.
+
 ## Known limitations
+
+- `java.lang.Class` objects themselves are not counted, and references from
+  classes to their class loader are not modeled, so class-loader leaks are not
+  attributed to the loader.
 
 - OQL queries derived properties, not arbitrary Java fields; exact-class `FROM`
   only (no `INSTANCEOF`/subclasses), no `ORDER BY`.

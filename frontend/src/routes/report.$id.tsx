@@ -150,6 +150,19 @@ function ReportPage() {
               </Alert>
             </div>
           ) : (
+            <>
+            {!!data?.summary.warnings?.length && (
+              <div className="mx-auto max-w-7xl px-4 pt-6 sm:px-6">
+                <Alert>
+                  <AlertTitle>Results may be incomplete</AlertTitle>
+                  <AlertDescription>
+                    {data.summary.warnings.map((w) => (
+                      <p key={w}>{w}</p>
+                    ))}
+                  </AlertDescription>
+                </Alert>
+              </div>
+            )}
             <SectionView
               reportId={id}
               section={section}
@@ -163,6 +176,7 @@ function ReportPage() {
               onBack={handleBack}
               onForward={handleForward}
             />
+            </>
           )}
         </main>
       </div>

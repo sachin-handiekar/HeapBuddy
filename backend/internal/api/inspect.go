@@ -22,7 +22,7 @@ const (
 // specific instance. When hash is set it identifies the object (0x… hex id);
 // otherwise the class's largest instance is used. Returns false if neither
 // resolves to a known object.
-func BuildInspectorData(g *analysis.ReferenceGraph, className, hash string) (InspectorData, bool) {
+func BuildInspectorData(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, className, hash string) (InspectorData, bool) {
 	if g == nil {
 		return InspectorData{}, false
 	}
@@ -51,19 +51,19 @@ func BuildInspectorData(g *analysis.ReferenceGraph, className, hash string) (Ins
 		ClassName:     g.ClassName(objID),
 		IdentityHash:  hexID(objID),
 		ShallowBytes:  size,
-		RetainedBytes: size, // no dominator-based retained size yet
+		RetainedBytes: dt.Retained(objID),
 		Instances:     g.InstanceCount(classID),
-		Fields:        buildInspectorFields(g, objID),
+		Fields:        buildInspectorFields(g, dt, objID),
 		Statics:       []InspectorField{}, // parser does not retain static field data
-		Incoming:      refNodes(g, g.Incoming(objID), directionIncoming),
-		Outgoing:      refNodes(g, g.Outgoing(objID), directionOutgoing),
+		Incoming:      refNodes(g, dt, g.Incoming(objID), directionIncoming),
+		Outgoing:      refNodes(g, dt, g.Outgoing(objID), directionOutgoing),
 	}, true
 }
 
 // BuildRefChildren returns the incoming or outgoing neighbours of the object
 // identified by parentID (a 0x… hex id), for lazy tree expansion. Returns false
 // for an unknown id or an invalid direction.
-func BuildRefChildren(g *analysis.ReferenceGraph, parentID, direction string) ([]InspectorRefNode, bool) {
+func BuildRefChildren(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, parentID, direction string) ([]InspectorRefNode, bool) {
 	if g == nil {
 		return nil, false
 	}
@@ -75,9 +75,9 @@ func BuildRefChildren(g *analysis.ReferenceGraph, parentID, direction string) ([
 	// that has no instance dump), so it yields an empty list rather than a 404.
 	switch direction {
 	case directionIncoming:
-		return refNodes(g, g.Incoming(objID), directionIncoming), true
+		return refNodes(g, dt, g.Incoming(objID), directionIncoming), true
 	case directionOutgoing:
-		return refNodes(g, g.Outgoing(objID), directionOutgoing), true
+		return refNodes(g, dt, g.Outgoing(objID), directionOutgoing), true
 	default:
 		return nil, false
 	}
@@ -86,7 +86,7 @@ func BuildRefChildren(g *analysis.ReferenceGraph, parentID, direction string) ([
 // buildInspectorFields lists the object's object-typed instance fields (the only
 // field data the parser retains). Array index "fields" are omitted here — they
 // appear in the outgoing references panel instead.
-func buildInspectorFields(g *analysis.ReferenceGraph, objID uint64) []InspectorField {
+func buildInspectorFields(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, objID uint64) []InspectorField {
 	out := []InspectorField{}
 	for _, e := range g.Outgoing(objID) {
 		if strings.HasPrefix(e.RefType, "[") {
@@ -99,7 +99,7 @@ func buildInspectorFields(g *analysis.ReferenceGraph, objID uint64) []InspectorF
 				ClassName:     className,
 				IdentityHash:  hexID(e.TargetId),
 				ShallowBytes:  size,
-				RetainedBytes: size,
+				RetainedBytes: dt.Retained(e.TargetId),
 			}
 		}
 		out = append(out, field)
@@ -114,7 +114,7 @@ func buildInspectorFields(g *analysis.ReferenceGraph, objID uint64) []InspectorF
 // node is the holder (SourceId); for outgoing edges it is the referenced object
 // (TargetId). childCount is that node's own neighbour count in the same
 // direction, so the UI knows whether it can expand further.
-func refNodes(g *analysis.ReferenceGraph, edges []types.Reference, direction string) []InspectorRefNode {
+func refNodes(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, edges []types.Reference, direction string) []InspectorRefNode {
 	out := make([]InspectorRefNode, 0, len(edges))
 	for _, e := range edges {
 		nodeID := e.TargetId
@@ -139,7 +139,7 @@ func refNodes(g *analysis.ReferenceGraph, edges []types.Reference, direction str
 			ClassName:     g.ClassName(nodeID),
 			IdentityHash:  hexID(nodeID),
 			ShallowBytes:  size,
-			RetainedBytes: size,
+			RetainedBytes: dt.Retained(nodeID),
 			ChildCount:    childCount,
 			IsRoot:        isRoot,
 		})

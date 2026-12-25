@@ -65,7 +65,7 @@ func (s *Server) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 		return // resolveAnalyzeSource already wrote the error response
 	}
 
-	// Only the headline report is built here (no dominator tree). On success
+	// Only the headline report is kept in memory. On success
 	// the bundle takes ownership of the dump file so the interactive views can
 	// be built on demand; the store deletes it on eviction. On any failure we
 	// must release the file (and any graph cache) ourselves.
@@ -348,7 +348,11 @@ func (s *Server) handleAPIInspect(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	data, found := api.BuildInspectorData(g, className, hash)
+	dt, ok := s.dominators(w, b)
+	if !ok {
+		return
+	}
+	data, found := api.BuildInspectorData(g, dt, className, hash)
 	if !found {
 		writeJSONError(w, http.StatusNotFound, "no matching object or class in this report")
 		return
@@ -367,7 +371,11 @@ func (s *Server) handleAPIInspectChildren(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	nodes, found := api.BuildRefChildren(g, r.PathValue("parentId"), r.PathValue("direction"))
+	dt, ok := s.dominators(w, b)
+	if !ok {
+		return
+	}
+	nodes, found := api.BuildRefChildren(g, dt, r.PathValue("parentId"), r.PathValue("direction"))
 	if !found {
 		writeJSONError(w, http.StatusNotFound, "unknown object id or direction")
 		return
@@ -388,7 +396,7 @@ func (s *Server) handleAPIOQL(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Query string `json:"query"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}

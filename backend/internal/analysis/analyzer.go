@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
@@ -9,8 +10,9 @@ import (
 
 // MemoryAnalyzer provides methods for analyzing heap dump data
 type MemoryAnalyzer struct {
-	heap     *HeapData
-	refGraph *ReferenceGraph // lazily built reverse-reference index (see graph)
+	heap       *HeapData
+	refGraph   *ReferenceGraph // lazily built reverse-reference index (see graph)
+	dominators *DominatorTree  // lazily built
 }
 
 // graph returns the reverse-reference index, building it on first use.
@@ -45,7 +47,15 @@ type HeapData struct {
 	Strings       map[uint64]string
 	Classes       map[uint64]types.ClassInfo
 	References    []types.Reference
-	Threads       map[uint64]types.ThreadInfo
+
+	// PrimArrays lists every primitive array; StringBacking maps a String to its
+	// backing one; CollectionSizes holds java.util collections' element counts;
+	// ThreadRoots lists live threads; Layout is what shallow sizes assume.
+	PrimArrays      []types.PrimitiveArray
+	StringBacking   map[uint64]uint64
+	CollectionSizes map[uint64]int64
+	ThreadRoots     []uint64
+	Layout          types.HeapLayout
 
 	// Primitive-array waste summary, carried from the parser (computed while
 	// reading array element bytes).
@@ -56,6 +66,10 @@ type HeapData struct {
 	LargestArrayBytes int64
 }
 
+func (h *HeapData) primArraySize(a types.PrimitiveArray) int64 {
+	return h.Layout.OrDefault().ArraySize(int64(a.Length), types.PrimitiveSize(a.Type))
+}
+
 // NewAnalyzer creates a new memory analyzer
 func NewAnalyzer(heap *HeapData) *MemoryAnalyzer {
 	return &MemoryAnalyzer{
@@ -63,303 +77,36 @@ func NewAnalyzer(heap *HeapData) *MemoryAnalyzer {
 	}
 }
 
-// AnalyzeStrings performs string deduplication analysis
-func (a *MemoryAnalyzer) AnalyzeStrings() (*types.StringAnalysis, error) {
-	analysis := &types.StringAnalysis{
-		Duplicates: make(map[string][]types.StringInstance),
+// Graph returns the reference graph, building it on first use.
+func (a *MemoryAnalyzer) Graph() *ReferenceGraph { return a.graph() }
+
+// Dominators returns the dominator tree, building it on first use.
+func (a *MemoryAnalyzer) Dominators() *DominatorTree {
+	if a.dominators == nil {
+		a.dominators = NewDominatorTree(a.graph(), a.totalHeapSize())
 	}
-
-	// Group strings by their value
-	valueMap := make(map[string][]types.StringInstance)
-
-	// First pass: collect all string instances
-	for objId, strValue := range a.heap.Strings {
-		if obj, exists := a.heap.Objects[objId]; exists {
-			// Skip empty strings and very short strings
-			if len(strValue) < 2 {
-				analysis.UniqueStrings++
-				continue
-			}
-
-			// Create string instance
-			instance := types.StringInstance{
-				ObjectId:   objId,
-				Value:      strValue,
-				Size:       obj.Size,
-				References: obj.References,
-			}
-
-			// Use string value as key for grouping
-			valueMap[strValue] = append(valueMap[strValue], instance)
-		}
-	}
-
-	// Second pass: analyze duplicates
-	for value, instances := range valueMap {
-		if len(instances) > 1 {
-			// Only count as duplicate if total wasted space is significant
-			totalSize := int64(0)
-			for _, inst := range instances {
-				totalSize += inst.Size
-			}
-			wastedSize := totalSize - instances[0].Size
-
-			// Only count as duplicate if wasting at least 24 bytes (typical String object overhead)
-			if wastedSize >= 24 {
-				analysis.DuplicateStrings++
-				analysis.TotalWastedBytes += wastedSize
-				analysis.Duplicates[value] = instances
-			} else {
-				analysis.UniqueStrings++
-			}
-		} else {
-			analysis.UniqueStrings++
-		}
-	}
-
-	return analysis, nil
+	return a.dominators
 }
 
-// AnalyzeCollections analyzes Java collection usage
-func (a *MemoryAnalyzer) AnalyzeCollections() (map[uint64]*types.CollectionStats, error) {
-	stats := make(map[uint64]*types.CollectionStats)
-
-	// Find collection objects
-	for objId, obj := range a.heap.Objects {
-		if classInfo, ok := a.heap.Classes[obj.ClassId]; ok {
-			switch {
-			case strings.HasSuffix(classInfo.ClassName, "java.util.ArrayList"):
-				stats[objId] = a.analyzeCollection(obj, classInfo)
-			case strings.HasSuffix(classInfo.ClassName, "java.util.HashMap"):
-				stats[objId] = a.analyzeCollection(obj, classInfo)
+// AnalyzeThreads lists the live threads by the memory only they keep alive.
+func (a *MemoryAnalyzer) AnalyzeThreads() []types.ThreadInfo {
+	dt := a.Dominators()
+	out := make([]types.ThreadInfo, 0, len(a.heap.ThreadRoots))
+	for _, id := range a.heap.ThreadRoots {
+		obj, ok := a.heap.Objects[id]
+		if !ok {
+			continue
+		}
+		info := types.ThreadInfo{ThreadId: id, ClassName: dt.ClassName(id), RetainedSize: dt.Retained(id)}
+		for _, ref := range obj.References {
+			if ref.RefType == "name" {
+				info.ThreadName = a.heap.Strings[ref.TargetId]
 			}
 		}
+		out = append(out, info)
 	}
-
-	return stats, nil
-}
-
-// analyzeCollection analyzes a collection object and returns its stats
-func (a *MemoryAnalyzer) analyzeCollection(obj *Object, class types.ClassInfo) *types.CollectionStats {
-	stats := &types.CollectionStats{
-		ObjectId:  obj.ObjectId,
-		ClassId:   obj.ClassId,
-		ClassName: class.ClassName,
-		Size:      obj.Size,
-	}
-
-	// Analyze collection properties based on type
-	switch class.ClassName {
-	case "java.util.ArrayList":
-		a.analyzeArrayList(obj, stats)
-	case "java.util.HashMap":
-		a.analyzeHashMap(obj, stats)
-	}
-
-	return stats
-}
-
-func (a *MemoryAnalyzer) analyzeArrayList(obj *Object, stats *types.CollectionStats) {
-	// Find elementData array
-	for _, ref := range obj.References {
-		if classInfo, ok := a.heap.Classes[ref.SourceId]; ok {
-			if strings.HasSuffix(classInfo.ClassName, "[Object") {
-				stats.Capacity = classInfo.ArrayLength
-				break
-			}
-		}
-	}
-
-	// Find size field
-	for _, ref := range obj.References {
-		if ref.RefType == "size" {
-			if sizeObj, ok := a.heap.Objects[ref.SourceId]; ok {
-				stats.ElementCount = int(sizeObj.Size)
-				break
-			}
-		}
-	}
-
-	stats.LoadFactor = float64(stats.ElementCount) / float64(stats.Capacity)
-	stats.WastedSpace = int64(stats.Capacity-stats.ElementCount) * 8 // assuming 8 bytes per reference
-}
-
-func (a *MemoryAnalyzer) analyzeHashMap(obj *Object, stats *types.CollectionStats) {
-	// Find table array
-	for _, ref := range obj.References {
-		if classInfo, ok := a.heap.Classes[ref.SourceId]; ok {
-			if strings.HasSuffix(classInfo.ClassName, "Node[]") {
-				stats.Capacity = classInfo.ArrayLength
-				break
-			}
-		}
-	}
-
-	// Find size field
-	for _, ref := range obj.References {
-		if ref.RefType == "size" {
-			if sizeObj, ok := a.heap.Objects[ref.SourceId]; ok {
-				stats.ElementCount = int(sizeObj.Size)
-				break
-			}
-		}
-	}
-
-	stats.LoadFactor = float64(stats.ElementCount) / float64(stats.Capacity)
-	stats.WastedSpace = int64(stats.Capacity-stats.ElementCount) * 16 // assuming 16 bytes per entry (Node object)
-}
-
-// AnalyzeThreads performs thread memory analysis
-func (a *MemoryAnalyzer) AnalyzeThreads() (*types.ThreadAnalysis, error) {
-	analysis := &types.ThreadAnalysis{
-		Threads:       make(map[uint64]*types.ThreadInfo),
-		TotalThreads:  0,
-		ActiveThreads: 0,
-		DaemonThreads: 0,
-	}
-
-	// Find thread objects
-	for id, obj := range a.heap.Objects {
-		if obj.IsThread {
-			threadInfo := a.analyzeThread(id)
-			if threadInfo != nil {
-				analysis.Threads[id] = threadInfo
-				analysis.TotalThreads++
-				if threadInfo.IsAlive {
-					analysis.ActiveThreads++
-				}
-				if threadInfo.Daemon {
-					analysis.DaemonThreads++
-				}
-				analysis.TotalStackSize += threadInfo.StackSize
-				analysis.TotalRetained += threadInfo.RetainedSize
-			}
-		}
-	}
-
-	return analysis, nil
-}
-
-// analyzeThread extracts thread information
-func (a *MemoryAnalyzer) analyzeThread(threadId uint64) *types.ThreadInfo {
-	obj, exists := a.heap.Objects[threadId]
-	if !exists {
-		return nil
-	}
-
-	info := &types.ThreadInfo{
-		ThreadId:     threadId,
-		LocalObjects: make([]uint64, 0),
-	}
-
-	// Extract thread name and state
-	for _, ref := range obj.References {
-		if targetObj, ok := a.heap.Objects[ref.TargetId]; ok {
-			if classInfo, ok := a.heap.Classes[targetObj.ClassId]; ok {
-				switch {
-				case strings.HasSuffix(classInfo.ClassName, "java.lang.String") && ref.RefType == "name":
-					if name, ok := a.heap.Strings[ref.TargetId]; ok {
-						info.ThreadName = name
-					}
-				case strings.HasSuffix(classInfo.ClassName, "java.lang.Thread$State") && ref.RefType == "threadStatus":
-					switch ref.TargetId {
-					case 0:
-						info.ThreadState = "NEW"
-					case 1:
-						info.ThreadState = "RUNNABLE"
-					case 2:
-						info.ThreadState = "BLOCKED"
-					case 3:
-						info.ThreadState = "WAITING"
-					case 4:
-						info.ThreadState = "TIMED_WAITING"
-					case 5:
-						info.ThreadState = "TERMINATED"
-					default:
-						info.ThreadState = "UNKNOWN"
-					}
-				case strings.HasSuffix(classInfo.ClassName, "java.lang.ThreadGroup") && ref.RefType == "group":
-					if group, ok := a.heap.Strings[ref.TargetId]; ok {
-						info.ThreadGroup = group
-					}
-				}
-			}
-		}
-	}
-
-	// Set default values if not found
-	if info.ThreadName == "" {
-		info.ThreadName = fmt.Sprintf("Thread-%d", info.ThreadId)
-	}
-	if info.ThreadGroup == "" {
-		info.ThreadGroup = "main"
-	}
-	if info.ThreadState == "" {
-		info.ThreadState = "UNKNOWN"
-	}
-
-	// Calculate stack size and check if daemon
-	for _, ref := range obj.References {
-		if ref.RefType == "stackSize" {
-			info.StackSize = int64(ref.TargetId)
-		} else if ref.RefType == "daemon" {
-			info.Daemon = ref.TargetId != 0
-		}
-	}
-
-	info.IsAlive = info.ThreadState != "TERMINATED" && info.ThreadState != "NEW"
-
-	// Calculate retained memory
-	info.RetainedSize = a.calculateThreadRetainedSize(threadId, make(map[uint64]bool))
-
-	// Find thread local objects
-	info.LocalObjects = a.findThreadLocalObjects(threadId)
-
-	return info
-}
-
-// findThreadLocalObjects finds objects referenced by a thread
-func (a *MemoryAnalyzer) findThreadLocalObjects(threadId uint64) []uint64 {
-	localObjects := make([]uint64, 0)
-	visited := make(map[uint64]bool)
-
-	// Start from thread object
-	obj, exists := a.heap.Objects[threadId]
-	if !exists {
-		return localObjects
-	}
-
-	// Add thread local references
-	for _, ref := range obj.References {
-		if !visited[ref.TargetId] {
-			visited[ref.TargetId] = true
-			localObjects = append(localObjects, ref.TargetId)
-		}
-	}
-
-	return localObjects
-}
-
-// calculateThreadRetainedSize calculates total retained memory for a thread
-func (a *MemoryAnalyzer) calculateThreadRetainedSize(threadId uint64, visited map[uint64]bool) int64 {
-	if visited[threadId] {
-		return 0
-	}
-	visited[threadId] = true
-
-	obj, exists := a.heap.Objects[threadId]
-	if !exists {
-		return 0
-	}
-
-	totalSize := obj.Size
-
-	// Add size of referenced objects
-	for _, ref := range obj.References {
-		totalSize += a.calculateThreadRetainedSize(ref.TargetId, visited)
-	}
-
-	return totalSize
+	sort.Slice(out, func(i, j int) bool { return out[i].RetainedSize > out[j].RetainedSize })
+	return out
 }
 
 // FindRetentionChains finds reference chains for specified objects
@@ -396,29 +143,20 @@ func (a *MemoryAnalyzer) findRetentionChain(targetId uint64, maxLength int) *typ
 		})
 	}
 
-	var totalSize int64
-	if obj, ok := a.heap.Objects[targetId]; ok {
-		totalSize = obj.Size
-	}
+	_, totalSize, _ := a.graph().Node(targetId)
 
 	return &types.RetentionChain{
 		TargetObjectId: targetId,
 		Path:           path,
 		TotalSize:      totalSize,
-		Description:    a.generateChainDescription(path, a.heap),
+		Description:    a.generateChainDescription(path),
 	}
 }
 
-func (a *MemoryAnalyzer) generateChainDescription(path []types.Reference, heap *HeapData) string {
+func (a *MemoryAnalyzer) generateChainDescription(path []types.Reference) string {
 	parts := make([]string, 0, len(path))
 	for _, ref := range path {
-		if obj, ok := a.heap.Objects[ref.SourceId]; ok {
-			if class, ok := a.heap.Classes[obj.ClassId]; ok {
-				parts = append(parts, fmt.Sprintf("%s [%s]", class.ClassName, ref.RefType))
-			}
-		}
+		parts = append(parts, fmt.Sprintf("%s [%s]", a.graph().ClassName(ref.SourceId), ref.RefType))
 	}
 	return strings.Join(parts, " -> ")
 }
-
-// (retained-size calculation lives in calculateThreadRetainedSize above)

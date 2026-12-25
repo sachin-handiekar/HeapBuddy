@@ -166,8 +166,8 @@ func TestPrimitiveArraysAttributedToClass(t *testing.T) {
 	for _, ci := range stats.Classes {
 		if ci.ClassName == "byte[]" {
 			found = true
-			if ci.ArrayBytes != 4 {
-				t.Errorf("byte[] ArrayBytes = %d, want 4", ci.ArrayBytes)
+			if ci.ArrayBytes != 24 { // 16-byte header + 4, aligned to 8
+				t.Errorf("byte[] ArrayBytes = %d, want 24", ci.ArrayBytes)
 			}
 			if ci.InstanceCount != 1 {
 				t.Errorf("byte[] InstanceCount = %d, want 1", ci.InstanceCount)

@@ -22,6 +22,7 @@ type DuplicateStringReport struct {
 type DuplicateObjectGroup struct {
 	ClassName   string
 	ClassId     uint64
+	Length      int // elements per array
 	Count       int
 	WastedBytes int64
 	SampleIds   []uint64
@@ -166,6 +167,24 @@ type ArrayWasteReport struct {
 	LargestArrayBytes int64
 }
 
+// LeakSuspect is a dominator-tree finding: one object, or many sibling objects
+// of one class, that exclusively keeps a large part of the heap alive.
+type LeakSuspect struct {
+	ObjectID      uint64 // the object, or the largest of the group
+	ClassName     string
+	IsClass       bool // the retainer is a class, through its static fields
+	Count         int  // 1 for a single object; group size otherwise
+	RetainedBytes int64
+	Percent       float64
+	// The accumulation point is where the retained memory fans out: following
+	// the largest child down from the suspect, the last object still holding
+	// most of it. This is usually the overgrown collection itself.
+	AccumulationID       uint64
+	AccumulationClass    string
+	AccumulationRetained int64
+	AccumulationChildren int
+}
+
 type FullAnalysisReport struct {
 	DuplicateStrings *DuplicateStringReport
 	DuplicateObjects *DuplicateObjectReport
@@ -177,5 +196,6 @@ type FullAnalysisReport struct {
 	ArrayWaste       *ArrayWasteReport
 	TopIssues        *TopIssuesReport
 	Recommendations  []Recommendation
+	LeakSuspects     []LeakSuspect
 	TotalHeapUsed    int64
 }

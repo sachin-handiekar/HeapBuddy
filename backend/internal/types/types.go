@@ -31,62 +31,16 @@ type Object struct {
 	ClassId    uint64
 	Size       int64
 	References []Reference
+	Length     int32 // element count, for object arrays
 	IsThread   bool
 }
 
-// StringInstance represents a String object in the heap
-type StringInstance struct {
-	ObjectId     uint64
-	Value        string
-	Size         int64
-	RetainedSize int64
-	References   []Reference
-}
-
-// StringAnalysis contains information about string usage and duplicates
-type StringAnalysis struct {
-	UniqueStrings    int
-	DuplicateStrings int
-	TotalWastedBytes int64
-	Duplicates       map[string][]StringInstance
-}
-
-// CollectionStats contains statistics about a Java collection
-type CollectionStats struct {
-	ObjectId     uint64
-	ClassId      uint64
-	ClassName    string
-	Size         int64
-	ElementCount int
-	Capacity     int
-	LoadFactor   float64
-	WastedSpace  int64
-	IsEmpty      bool
-	IsOversized  bool
-}
-
-// ThreadInfo contains information about a thread's memory usage
+// ThreadInfo describes one live thread and the memory only it keeps alive.
 type ThreadInfo struct {
 	ThreadId     uint64
 	ThreadName   string
-	ThreadState  string
-	StackSize    int64
-	LocalObjects []uint64
+	ClassName    string
 	RetainedSize int64
-	ThreadGroup  string
-	Priority     int
-	Daemon       bool
-	IsAlive      bool
-}
-
-// ThreadAnalysis contains the results of thread memory analysis
-type ThreadAnalysis struct {
-	Threads        map[uint64]*ThreadInfo
-	TotalThreads   int
-	ActiveThreads  int
-	DaemonThreads  int
-	TotalStackSize int64
-	TotalRetained  int64
 }
 
 // RetentionChain represents a chain of object references
