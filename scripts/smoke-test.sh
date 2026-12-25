@@ -32,9 +32,9 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 
-# The page, and a script it refers to.
+# The page, and a script it refers to (-a: the page contains control characters).
 curl -sSf "$url/" >"$tmp/index.html"
-script=$(grep -oE '/assets/[A-Za-z0-9_.-]+\.js' "$tmp/index.html" | head -n 1)
+script=$(grep -aoE '/assets/[A-Za-z0-9_.-]+\.js' "$tmp/index.html" | head -n 1)
 curl -sSf "$url$script" >"$tmp/script.js"
 test -s "$tmp/script.js"
 

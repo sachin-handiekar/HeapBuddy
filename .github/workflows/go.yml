@@ -62,7 +62,8 @@ jobs:
 
       - name: Lint
         # Formatting is not checked yet: most files predate the prettier setup.
-        run: npx eslint . --rule 'prettier/prettier: off'
+        run: |
+          npx eslint . --rule 'prettier/prettier: off'
 
       - name: Build
         run: npm run build
