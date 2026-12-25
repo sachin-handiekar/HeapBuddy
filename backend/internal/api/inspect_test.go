@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -16,8 +17,8 @@ func inspectTestGraph() *analysis.ReferenceGraph {
 		holderClass = 10
 		leafClass   = 11
 	)
-	h := &analysis.HeapData{
-		Objects: map[uint64]*analysis.Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			holderID: {ObjectId: holderID, ClassId: holderClass, Size: 32, References: []types.Reference{
 				{SourceId: holderID, TargetId: leafID, RefType: "child"},
 			}},
@@ -29,13 +30,18 @@ func inspectTestGraph() *analysis.ReferenceGraph {
 			leafClass:   {ClassId: leafClass, ClassName: "com/app/Leaf", InstanceCount: 1},
 		},
 	}
-	return analysis.NewReferenceGraph(h)
+	return analysis.NewReferenceGraph(h.Build())
+}
+
+// inspectTestDominators sizes the graph's 56-byte heap.
+func inspectTestDominators(g *analysis.ReferenceGraph) *analysis.DominatorTree {
+	return analysis.NewDominatorTree(g, 56)
 }
 
 func TestBuildInspectorDataByClass(t *testing.T) {
 	g := inspectTestGraph()
 
-	data, ok := BuildInspectorData(g, "com.app.Leaf", "")
+	data, ok := BuildInspectorData(g, inspectTestDominators(g), "com.app.Leaf", "")
 	if !ok {
 		t.Fatal("BuildInspectorData(Leaf) returned not-found")
 	}
@@ -60,12 +66,15 @@ func TestBuildInspectorDataByClass(t *testing.T) {
 func TestBuildInspectorDataByHashAndFields(t *testing.T) {
 	g := inspectTestGraph()
 
-	data, ok := BuildInspectorData(g, "", "0x1") // the holder
+	data, ok := BuildInspectorData(g, inspectTestDominators(g), "", "0x1") // the holder
 	if !ok {
 		t.Fatal("BuildInspectorData(0x1) returned not-found")
 	}
 	if data.ClassName != "com.app.Holder" {
 		t.Errorf("class = %q, want com.app.Holder", data.ClassName)
+	}
+	if data.RetainedBytes != 56 { // holder 32 + leaf 24
+		t.Errorf("retained = %d, want 56", data.RetainedBytes)
 	}
 	if len(data.Fields) != 1 || data.Fields[0].Name != "child" || data.Fields[0].Target == nil {
 		t.Fatalf("fields = %+v, want one object field 'child' with a target", data.Fields)
@@ -81,18 +90,18 @@ func TestBuildInspectorDataByHashAndFields(t *testing.T) {
 func TestBuildRefChildren(t *testing.T) {
 	g := inspectTestGraph()
 
-	kids, ok := BuildRefChildren(g, "0x1", "outgoing")
+	kids, ok := BuildRefChildren(g, inspectTestDominators(g), "0x1", "outgoing")
 	if !ok || len(kids) != 1 || kids[0].ID != "0x2" {
 		t.Errorf("outgoing children of 0x1 = %+v (ok=%v), want [leaf 0x2]", kids, ok)
 	}
-	if _, ok := BuildRefChildren(g, "0x1", "sideways"); ok {
+	if _, ok := BuildRefChildren(g, inspectTestDominators(g), "0x1", "sideways"); ok {
 		t.Error("invalid direction should return not-found")
 	}
 	// A valid-but-unknown id has no references — empty list, not an error.
-	if kids, ok := BuildRefChildren(g, "0xdeadbeef", "incoming"); !ok || len(kids) != 0 {
+	if kids, ok := BuildRefChildren(g, inspectTestDominators(g), "0xdeadbeef", "incoming"); !ok || len(kids) != 0 {
 		t.Errorf("unknown id = %+v (ok=%v), want empty, ok", kids, ok)
 	}
-	if _, ok := BuildRefChildren(g, "not-hex", "incoming"); ok {
+	if _, ok := BuildRefChildren(g, inspectTestDominators(g), "not-hex", "incoming"); ok {
 		t.Error("unparseable id should return not-found")
 	}
 }

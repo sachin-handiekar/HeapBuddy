@@ -6,121 +6,111 @@ import (
 	"fmt"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
+	"github.com/sachin-handiekar/HeapBuddy/internal/offheap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/parser"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
-// BuildHeapData wraps raw parser output in the in-memory model the analyzer
-// consumes. The object/array/static-holder maps are shared directly with the
-// parser's output — they hold *types.Object pointers, so no per-object copy is
-// made (the parser is done mutating them by the time analysis begins). Only the
-// small per-class map is copied (values, one entry per class). This avoids a full
-// second copy of the heap graph, which dominates memory on large dumps.
-func BuildHeapData(stats *parser.HeapStats) *analysis.HeapData {
-	heapData := &analysis.HeapData{
-		Objects:       stats.Objects,
-		ArrayObjects:  stats.ObjectArrays,
-		StaticHolders: stats.StaticHolders,
-		GCRoots:       stats.GCRoots,
-		Strings:       stats.StringValues,
-		Classes:       make(map[uint64]types.ClassInfo, len(stats.Classes)),
-		References:    make([]types.Reference, 0),
-		Threads:       make(map[uint64]types.ThreadInfo),
+// Options configure an analysis.
+type Options struct {
+	Debug   bool
+	TempDir string // for the working files of large dumps; "" is the OS default
 
-		SparseArrayCount:  stats.SparseArrayCount,
-		SparseArrayBytes:  stats.SparseArrayBytes,
-		HumongousCount:    stats.HumongousCount,
-		HumongousBytes:    stats.HumongousBytes,
-		LargestArrayBytes: stats.LargestArrayBytes,
-	}
-
-	for id, info := range stats.Classes {
-		heapData.Classes[id] = *info
-	}
-
-	return heapData
+	allOffHeap bool // for tests: use files whatever the size
 }
 
-// AnalyzeFile parses an HPROF file at path and runs the full analysis, returning
-// the parse statistics and the combined report. It is the single entry point
-// used by both `heapbuddy analyze` and `heapbuddy serve`.
-func AnalyzeFile(path string, debug bool) (*parser.HeapStats, *types.FullAnalysisReport, error) {
-	stats, _, report, err := parseAndAnalyze(path, debug)
-	return stats, report, err
+// Result is everything one analysis pass produces.
+type Result struct {
+	Stats    *parser.HeapStats
+	Report   *types.FullAnalysisReport
+	Analyzer *analysis.MemoryAnalyzer // for follow-up queries, until Close
 }
 
-// AnalyzeFileWithGraph is like AnalyzeFile but also returns a reverse-reference
-// graph over the heap, used by the JSON API to explain object retention (leak
-// chains, and later the object inspector). It is a separate entry point so the
-// HTML report path, which doesn't need the graph, doesn't pay to build it.
-func AnalyzeFileWithGraph(path string, debug bool) (*parser.HeapStats, *types.FullAnalysisReport, *analysis.ReferenceGraph, error) {
-	stats, heapData, report, err := parseAndAnalyze(path, debug)
+// Close releases the heap. Stats and Report stay valid.
+func (r *Result) Close() {
+	r.Analyzer.Close()
+	r.Stats.Heap = nil
+}
+
+// Analyze parses the dump once and runs the full analysis. It is the single
+// analysis path behind both `heapbuddy analyze` and `heapbuddy serve`. The caller
+// must Close the result.
+func Analyze(path string, opt Options) (res *Result, err error) {
+	stats, err := parse(path, opt)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	return stats, report, analysis.NewReferenceGraph(heapData), nil
+	res = &Result{Stats: stats, Analyzer: analysis.NewAnalyzer(stats.Heap)}
+	defer closeOnError(&res, &err)
+	defer offheap.Catch(&err)
+	res.Report = res.Analyzer.RunFullAnalysis()
+	return res, nil
 }
 
-// AnalyzeFileCachingGraph is AnalyzeFile plus the Phase 2b graph cache: while
-// the parsed object maps are still alive it builds the compact reference graph
-// and serializes it to graphPath, so the interactive views can later be served
+func closeOnError(res **Result, err *error) {
+	if *err != nil && *res != nil {
+		(*res).Close()
+		*res = nil
+	}
+}
+
+// AnalyzeFile is Analyze for callers that need only the statistics and report.
+func AnalyzeFile(path string, opt Options) (*parser.HeapStats, *types.FullAnalysisReport, error) {
+	res, err := Analyze(path, opt)
+	if err != nil {
+		return nil, nil, err
+	}
+	res.Close()
+	return res.Stats, res.Report, nil
+}
+
+// AnalyzeFileCachingGraph is AnalyzeFile plus the graph cache: it also writes the
+// reference graph to graphPath, so the interactive views can later be served
 // from a fast mmap load (analysis.LoadGraphFile) instead of a full re-parse.
 // A cache-write failure is reported separately (cacheErr) and does not fail the
 // analysis — the caller keeps the re-parse fallback.
-func AnalyzeFileCachingGraph(path, graphPath string, debug bool) (stats *parser.HeapStats, report *types.FullAnalysisReport, cacheErr error, err error) {
-	stats, heapData, report, err := parseAndAnalyze(path, debug)
+func AnalyzeFileCachingGraph(path, graphPath string, opt Options) (stats *parser.HeapStats, report *types.FullAnalysisReport, cacheErr error, err error) {
+	res, err := Analyze(path, opt)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	cacheErr = analysis.NewReferenceGraph(heapData).WriteFile(graphPath)
-	return stats, report, cacheErr, nil
+	defer res.Close()
+	return res.Stats, res.Report, res.Analyzer.Graph().WriteFile(graphPath), nil
 }
 
-// LoadGraph parses the dump at path and builds only the reverse-reference graph,
-// skipping the per-class report. It backs the on-demand construction of the
-// interactive views (Object Inspector, OQL, dominator tree): those are built
-// lazily on first request rather than eagerly for every analysis, so a dump the
-// user only skims (summary + waste) never pays for — or holds in memory — the
-// full object graph.
-func LoadGraph(path string, debug bool) (*analysis.ReferenceGraph, error) {
+// LoadGraph parses the dump at path and builds only the reference graph. It backs
+// the interactive views (Object Inspector, OQL, dominator tree) when there is no
+// graph cache.
+func LoadGraph(path string, opt Options) (g *analysis.ReferenceGraph, err error) {
+	stats, err := parse(path, opt)
+	if err != nil {
+		return nil, err
+	}
+	defer offheap.Catch(&err)
+	return analysis.NewReferenceGraph(stats.Heap), nil
+}
+
+// Dominators computes the dominator tree of a graph. totalHeap is its live bytes.
+func Dominators(g *analysis.ReferenceGraph, totalHeap int64) (dt *analysis.DominatorTree, err error) {
+	defer offheap.Catch(&err)
+	return analysis.NewDominatorTree(g, totalHeap), nil
+}
+
+func parse(path string, opt Options) (*parser.HeapStats, error) {
 	p, err := parser.NewParser(path)
 	if err != nil {
 		return nil, fmt.Errorf("creating parser: %w", err)
 	}
 	defer p.Close()
-
-	if debug {
-		p.SetDebug(true)
+	p.SetDebug(opt.Debug)
+	p.SetTempDir(opt.TempDir)
+	if opt.allOffHeap {
+		p.SetOffHeapFrom(0)
 	}
 
 	stats, err := p.Parse()
 	if err != nil {
 		return nil, fmt.Errorf("parsing heap dump: %w", err)
 	}
-	return analysis.NewReferenceGraph(BuildHeapData(stats)), nil
-}
-
-// parseAndAnalyze parses the dump once and runs the full analysis, returning the
-// shared HeapData so callers can build extra indexes (e.g. the reference graph)
-// without re-parsing.
-func parseAndAnalyze(path string, debug bool) (*parser.HeapStats, *analysis.HeapData, *types.FullAnalysisReport, error) {
-	p, err := parser.NewParser(path)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("creating parser: %w", err)
-	}
-	defer p.Close()
-
-	if debug {
-		p.SetDebug(true)
-	}
-
-	stats, err := p.Parse()
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("parsing heap dump: %w", err)
-	}
-
-	heapData := BuildHeapData(stats)
-	report := analysis.NewAnalyzer(heapData).RunFullAnalysis()
-
-	return stats, heapData, report, nil
+	return stats, nil
 }

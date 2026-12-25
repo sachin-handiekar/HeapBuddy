@@ -1,10 +1,14 @@
 package pipeline
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
-	"github.com/sachin-handiekar/HeapBuddy/internal/parser"
+	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
+	"github.com/sachin-handiekar/HeapBuddy/internal/offheap"
 )
 
 // sampleDump is the small fixture shared with the parser/analysis tests.
@@ -13,61 +17,76 @@ func sampleDump(tb testing.TB) string {
 	return filepath.Join("..", "..", "sample-hprof", "sample.hprof")
 }
 
-func parseSample(tb testing.TB) *parser.HeapStats {
-	tb.Helper()
-	p, err := parser.NewParser(sampleDump(tb))
+// TestOffHeapMatchesOnHeap analyzes a real dump with every table in a file, as
+// happens with large dumps, and expects the same report and no files left over.
+func TestOffHeapMatchesOnHeap(t *testing.T) {
+	_, want, err := AnalyzeFile(sampleDump(t), Options{})
 	if err != nil {
-		tb.Fatalf("NewParser: %v", err)
+		t.Fatal(err)
 	}
-	defer p.Close()
-	stats, err := p.Parse()
+	dir := t.TempDir()
+	res, err := Analyze(sampleDump(t), Options{TempDir: dir, allOffHeap: true})
 	if err != nil {
-		tb.Fatalf("Parse: %v", err)
+		t.Fatal(err)
 	}
-	return stats
-}
-
-// TestBuildHeapDataSharesObjectMaps verifies the analysis model shares the
-// parser's object maps by reference rather than copying them — the core of the
-// Phase 1 memory reduction. A copy would allocate new maps and break identity.
-func TestBuildHeapDataSharesObjectMaps(t *testing.T) {
-	stats := parseSample(t)
-	if len(stats.Objects) == 0 {
-		t.Fatal("sample produced no objects")
+	threads := len(res.Analyzer.AnalyzeThreads())
+	res.Close()
+	if !reflect.DeepEqual(res.Report, want) {
+		t.Error("reports differ")
 	}
-
-	hd := BuildHeapData(stats)
-
-	// Pointer-identical: same underlying map header, and the same *types.Object
-	// values inside it — no per-object copy was made.
-	for id, obj := range stats.Objects {
-		if hd.Objects[id] != obj {
-			t.Fatalf("object %d was copied, not shared", id)
-			break
-		}
+	if threads != len(res.Stats.ThreadRoots) {
+		t.Errorf("%d threads, want %d", threads, len(res.Stats.ThreadRoots))
 	}
-	for id, arr := range stats.ObjectArrays {
-		if hd.ArrayObjects[id] != arr {
-			t.Fatalf("array object %d was copied, not shared", id)
-			break
-		}
-	}
-	for id, sh := range stats.StaticHolders {
-		if hd.StaticHolders[id] != sh {
-			t.Fatalf("static holder %d was copied, not shared", id)
-			break
-		}
+	if left, _ := os.ReadDir(dir); len(left) != 0 {
+		t.Errorf("%d working files left behind", len(left))
 	}
 }
 
-// BenchmarkBuildHeapData measures the cost of wrapping parser output in the
-// analysis model. With map sharing it should allocate only the small per-class
-// map, independent of the (much larger) object count. Run with -benchmem.
-func BenchmarkBuildHeapData(b *testing.B) {
-	stats := parseSample(b)
-	b.ReportAllocs()
-	b.ResetTimer()
+func TestStorageFailureIsAnError(t *testing.T) {
+	opt := Options{TempDir: filepath.Join(t.TempDir(), "missing"), allOffHeap: true}
+	var storage *offheap.Error
+	if _, _, err := AnalyzeFile(sampleDump(t), opt); !errors.As(err, &storage) {
+		t.Errorf("err = %v, want an *offheap.Error", err)
+	}
+}
+
+func BenchmarkAnalyze(b *testing.B) {
 	for i := 0; i < b.N; i++ {
-		_ = BuildHeapData(stats)
+		if _, _, err := AnalyzeFile(sampleDump(b), Options{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// TestInteractiveViewsOffHeap loads a cached graph and builds the dominator tree
+// the way the server does, checking retained sizes against the analysis.
+func TestInteractiveViewsOffHeap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "g.hbgraph")
+	res, err := Analyze(sampleDump(t), Options{TempDir: t.TempDir(), allOffHeap: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	if err := res.Analyzer.Graph().WriteFile(path); err != nil {
+		t.Fatal(err)
+	}
+	g, err := analysis.LoadGraphFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	dt, err := Dominators(g, res.Report.LiveBytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dt.Close()
+	want := res.Analyzer.Dominators()
+	if !reflect.DeepEqual(dt.Roots(), want.Roots()) {
+		t.Fatal("dominator roots differ")
+	}
+	for _, id := range want.Roots() {
+		if dt.Retained(id) != want.Retained(id) || !reflect.DeepEqual(dt.Children(id), want.Children(id)) {
+			t.Fatalf("object 0x%x differs", id)
+		}
 	}
 }

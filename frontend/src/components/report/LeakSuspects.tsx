@@ -1,14 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
-  ArrowRight,
   ChevronDown,
   ExternalLink,
   FileSearch,
-  Server,
 } from "lucide-react";
 import { api, formatBytes, formatPercent } from "@/lib/api";
 import type { LeakSeverity, LeakSuspectDetail } from "@/lib/mockData";
+import { ReferenceChain } from "@/components/report/ReferenceChain";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -17,15 +16,6 @@ const SEVERITY: Record<LeakSeverity, { bg: string; label: string }> = {
   high: { bg: "border-[color:var(--warning)]/40 bg-[color:var(--warning)]/15 text-[color:var(--warning)]", label: "High" },
   medium: { bg: "border-[color:var(--accent-violet)]/40 bg-[color:var(--accent-violet)]/15 text-[color:var(--accent-violet)]", label: "Medium" },
   low: { bg: "border-border bg-muted/40 text-muted-foreground", label: "Low" },
-};
-
-const KIND_GLYPH: Record<string, string> = {
-  "gc-root": "◆",
-  static: "S",
-  field: ".",
-  "array-element": "[]",
-  "thread-local": "T",
-  object: "○",
 };
 
 export function LeakSuspects({
@@ -46,7 +36,7 @@ export function LeakSuspects({
       <div className="mb-6">
         <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">Leak Suspects</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Heuristically-detected objects retaining outsized portions of the heap.
+          Objects that exclusively keep a large share of the heap alive, from the dominator tree.
         </p>
       </div>
 
@@ -62,6 +52,9 @@ export function LeakSuspects({
             <AlertTriangle className="h-4 w-4" />
           </div>
           <div className="text-lg font-semibold">No leak suspects detected</div>
+          <p className="mt-2 text-sm text-muted-foreground">
+            No single object retains 10% of the heap, and no group of same-class objects 20%.
+          </p>
         </div>
       ) : (
         <div className="space-y-4">
@@ -101,7 +94,7 @@ function LeakCard({
             {formatBytes(leak.retainedBytes)}
           </div>
           <div className="font-mono text-[11px] text-muted-foreground">
-            {formatPercent(leak.percentOfHeap)} of heap
+            {formatPercent(leak.percentOfHeap)} of live heap
           </div>
         </div>
       </header>
@@ -153,48 +146,7 @@ function LeakCard({
               {leak.rootChain.length} hops
             </span>
           </div>
-          <ol className="relative space-y-0">
-            {leak.rootChain.map((step, i) => {
-              const isLast = i === leak.rootChain.length - 1;
-              return (
-                <li key={i} className="relative pl-7">
-                  {!isLast && (
-                    <span className="absolute left-[11px] top-7 h-[calc(100%-1rem)] w-px bg-border" />
-                  )}
-                  <span
-                    className={`absolute left-0 top-1 grid h-6 w-6 place-items-center rounded-full border font-mono text-[10px] ${
-                      step.kind === "gc-root"
-                        ? "border-[color:var(--warning)]/40 bg-[color:var(--warning)]/10 text-[color:var(--warning)]"
-                        : isLast
-                          ? "border-destructive/40 bg-destructive/10 text-destructive"
-                          : "border-border bg-muted/40 text-muted-foreground"
-                    }`}
-                  >
-                    {step.kind === "gc-root" ? (
-                      <Server className="h-3 w-3" />
-                    ) : (
-                      KIND_GLYPH[step.kind] ?? "○"
-                    )}
-                  </span>
-                  <button
-                    onClick={() => onInspect({ className: step.className })}
-                    className="group block w-full rounded-md px-2 py-1 text-left transition-colors hover:bg-muted/40"
-                  >
-                    <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                      <span>{step.label}</span>
-                      {step.detail && (
-                        <span className="font-mono text-muted-foreground/70">{step.detail}</span>
-                      )}
-                      <ArrowRight className="ml-auto h-3 w-3 opacity-0 transition-opacity group-hover:opacity-100" />
-                    </div>
-                    <div className="truncate font-mono text-xs text-foreground/90">
-                      {step.className}
-                    </div>
-                  </button>
-                </li>
-              );
-            })}
-          </ol>
+          <ReferenceChain steps={leak.rootChain} onInspect={onInspect} />
         </div>
       </div>
     </article>

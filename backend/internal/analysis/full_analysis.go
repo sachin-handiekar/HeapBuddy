@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -13,7 +14,10 @@ func (a *MemoryAnalyzer) RunFullAnalysis() *types.FullAnalysisReport {
 		TotalHeapUsed: a.totalHeapSize(),
 	}
 
+	report.UnreachableObjects, report.UnreachableBytes = a.graph().Unreachable()
+
 	report.DuplicateStrings = a.AnalyzeDuplicateStrings()
+	report.DuplicateObjects = a.AnalyzeDuplicateArrays()
 	report.CollectionWaste = a.AnalyzeCollectionWaste()
 	report.MemoryByClass = a.AnalyzeMemoryByClass()
 	report.BoxedNumbers = a.AnalyzeBoxedNumbers()
@@ -21,6 +25,15 @@ func (a *MemoryAnalyzer) RunFullAnalysis() *types.FullAnalysisReport {
 	report.ArrayWaste = a.AnalyzeArrayWaste()
 	report.TopIssues = a.buildTopIssues(report) // after the per-category reports
 	report.Recommendations = a.GenerateRecommendations(report)
+	report.Threads = a.AnalyzeThreads()
+	report.ClassLoaders = a.AnalyzeClassLoaders()
+	report.LeakSuspects = a.Dominators().LeakSuspects(report.ClassLoaders)
+
+	retained := a.Dominators().RetainedByClass()
+	for i := range report.MemoryByClass.Entries {
+		e := &report.MemoryByClass.Entries[i]
+		e.RetainedBytes = retained[normalizeName(e.ClassName)]
+	}
 
 	return report
 }
@@ -39,6 +52,37 @@ func (a *MemoryAnalyzer) AnalyzeArrayWaste() *types.ArrayWasteReport {
 	if totalHeap > 0 {
 		r.SparsePercent = float64(r.SparseBytes) / float64(totalHeap) * 100
 	}
+	if r.SparseCount == 0 {
+		return r
+	}
+
+	g := a.graph()
+	byClass := make(map[int32]*types.SparseArrayType)
+	for i, k := range g.kinds {
+		if k != heap.Primitive || g.flags[i]&heap.Sparse == 0 {
+			continue
+		}
+		t := byClass[g.classIdx[i]]
+		if t == nil {
+			t = &types.SparseArrayType{ClassName: g.classNameAt(int32(i))}
+			byClass[g.classIdx[i]] = t
+		}
+		t.Count++
+		t.Bytes += int64(g.length[i]) * types.PrimitiveSize(g.elems[i])
+		if g.sizes[i] > t.LargestBytes {
+			t.LargestID, t.LargestBytes = g.ids[i], g.sizes[i]
+		}
+	}
+	for _, t := range byClass {
+		r.SparseByType = append(r.SparseByType, *t)
+	}
+	sort.Slice(r.SparseByType, func(i, j int) bool {
+		x, y := &r.SparseByType[i], &r.SparseByType[j]
+		if x.Bytes != y.Bytes {
+			return x.Bytes > y.Bytes
+		}
+		return x.ClassName < y.ClassName
+	})
 	return r
 }
 
@@ -98,7 +142,7 @@ func (a *MemoryAnalyzer) buildTopIssues(report *types.FullAnalysisReport) *types
 		add("duplicate-strings", "Duplicate strings", report.DuplicateStrings.TotalWastedBytes, true)
 	}
 	if report.DuplicateObjects != nil {
-		add("duplicate-objects", "Duplicate objects", report.DuplicateObjects.TotalWastedBytes, true)
+		add("duplicate-arrays", "Duplicate primitive arrays", report.DuplicateObjects.TotalWastedBytes, true)
 	}
 	if report.BoxedNumbers != nil {
 		add("boxed-numbers", "Boxed primitives", report.BoxedNumbers.WastedBytes, true)
@@ -109,20 +153,6 @@ func (a *MemoryAnalyzer) buildTopIssues(report *types.FullAnalysisReport) *types
 		r.ReclaimablePercent = float64(r.ReclaimableBytes) / float64(totalHeap) * 100
 	}
 	return r
-}
-
-// compressedOopsMaxHeap is the heap size above which HotSpot drops compressed
-// oops, growing object/array headers.
-const compressedOopsMaxHeap = 32 * 1024 * 1024 * 1024 // 32 GiB
-
-// headerSizes returns the per-object and per-array JVM header sizes for a heap of
-// the given total size. Below 32 GiB HotSpot uses compressed oops (12 B object,
-// 16 B array); at or above it they grow to 16 B and 20 B.
-func headerSizes(totalHeap int64) (object, array int64) {
-	if totalHeap >= compressedOopsMaxHeap {
-		return 16, 20
-	}
-	return 12, 16
 }
 
 // isArrayClassName reports whether a class name denotes an array — either the
@@ -137,7 +167,11 @@ func isArrayClassName(name string) bool {
 // reduce it is to have fewer objects.
 func (a *MemoryAnalyzer) AnalyzeObjectHeaders() *types.ObjectHeaderReport {
 	totalHeap := a.totalHeapSize()
-	objH, arrH := headerSizes(totalHeap)
+	layout := a.heap.Layout.OrDefault()
+	objH, arrH := layout.ObjectHeader, layout.ArrayHeader
+	if objH == 0 {
+		objH = 8 // ART: header words are dumped as java.lang.Object fields
+	}
 	rep := &types.ObjectHeaderReport{ObjectHeader: objH, ArrayHeader: arrH}
 
 	for _, ci := range a.heap.Classes {
@@ -166,7 +200,11 @@ func (a *MemoryAnalyzer) AnalyzeObjectHeaders() *types.ObjectHeaderReport {
 		}
 	}
 	sort.Slice(rep.Entries, func(i, j int) bool {
-		return rep.Entries[i].OverheadBytes > rep.Entries[j].OverheadBytes
+		x, y := &rep.Entries[i], &rep.Entries[j]
+		if x.OverheadBytes != y.OverheadBytes {
+			return x.OverheadBytes > y.OverheadBytes
+		}
+		return x.ClassName < y.ClassName
 	})
 	if len(rep.Entries) > 12 {
 		rep.Entries = rep.Entries[:12]
@@ -176,8 +214,7 @@ func (a *MemoryAnalyzer) AnalyzeObjectHeaders() *types.ObjectHeaderReport {
 
 // totalHeapSize returns total shallow bytes across the whole heap: instances
 // plus object arrays plus primitive arrays. It sums per-class
-// (InstanceSize + ArrayBytes); iterating only a.heap.Objects would undercount,
-// since that map holds instances and excludes primitive arrays entirely.
+// (InstanceSize + ArrayBytes); the per-class totals are kept by the parser.
 func (a *MemoryAnalyzer) totalHeapSize() int64 {
 	var total int64
 	for _, ci := range a.heap.Classes {
@@ -186,155 +223,10 @@ func (a *MemoryAnalyzer) totalHeapSize() int64 {
 	return total
 }
 
-// AnalyzeDuplicateStrings finds String instances with duplicate values and calculates waste
-func (a *MemoryAnalyzer) AnalyzeDuplicateStrings() *types.DuplicateStringReport {
-	report := &types.DuplicateStringReport{}
-
-	// Find the classId for java/lang/String
-	var stringClassId uint64
-	for cid, ci := range a.heap.Classes {
-		if ci.ClassName == "java/lang/String" || ci.ClassName == "java.lang.String" {
-			stringClassId = cid
-			break
-		}
-	}
-	if stringClassId == 0 {
-		return report // no String class found
-	}
-
-	// Collect string objects and their values from the string map
-	// The Strings map contains stringId -> value from HPROF UTF8 records
-	// We need to match String objects to their char[] backing values
-	valueGroups := make(map[string][]uint64) // value -> list of object IDs
-
-	for objId, obj := range a.heap.Objects {
-		if obj.ClassId == stringClassId {
-			report.TotalStrings++
-			// Try to look up the string value from the string map
-			if val, ok := a.heap.Strings[objId]; ok {
-				valueGroups[val] = append(valueGroups[val], objId)
-			}
-		}
-	}
-
-	// Analyze groups
-	totalHeap := a.totalHeapSize()
-	for value, objIds := range valueGroups {
-		if len(objIds) > 1 {
-			// Calculate wasted bytes: (count - 1) * avg size
-			var totalSize int64
-			for _, id := range objIds {
-				if obj, ok := a.heap.Objects[id]; ok {
-					totalSize += obj.Size
-				}
-			}
-			avgSize := totalSize / int64(len(objIds))
-			wasted := avgSize * int64(len(objIds)-1)
-
-			report.DuplicateGroups++
-			report.TotalWastedBytes += wasted
-
-			report.Groups = append(report.Groups, types.DuplicateStringGroup{
-				Value:       truncateString(value, 100),
-				Count:       len(objIds),
-				WastedBytes: wasted,
-				Instances:   objIds,
-			})
-		}
-	}
-
-	// UniqueStrings = number of distinct resolved values plus strings whose value
-	// could not be resolved (each unresolved string is treated as unique). This
-	// preserves the identity: TotalStrings - UniqueStrings == redundant duplicate
-	// instances. The previous formula (TotalStrings - DuplicateGroups) was wrong —
-	// e.g. 10 instances of one value reported 9 unique strings instead of 1.
-	matched := 0
-	for _, objIds := range valueGroups {
-		matched += len(objIds)
-	}
-	report.UniqueStrings = len(valueGroups) + (report.TotalStrings - matched)
-	if totalHeap > 0 {
-		report.WastedPercent = float64(report.TotalWastedBytes) / float64(totalHeap) * 100
-	}
-
-	// Sort groups by wasted bytes descending
-	sort.Slice(report.Groups, func(i, j int) bool {
-		return report.Groups[i].WastedBytes > report.Groups[j].WastedBytes
-	})
-
-	return report
-}
-
-// AnalyzeCollectionWaste finds underutilized and empty collections
-func (a *MemoryAnalyzer) AnalyzeCollectionWaste() *types.CollectionWasteReport {
-	report := &types.CollectionWasteReport{}
-
-	collectionPatterns := []string{
-		"java/util/ArrayList", "java.util.ArrayList",
-		"java/util/HashMap", "java.util.HashMap",
-		"java/util/LinkedList", "java.util.LinkedList",
-		"java/util/HashSet", "java.util.HashSet",
-		"java/util/Hashtable", "java.util.Hashtable",
-		"java/util/Vector", "java.util.Vector",
-		"java/util/LinkedHashMap", "java.util.LinkedHashMap",
-		"java/util/TreeMap", "java.util.TreeMap",
-		"java/util/concurrent/ConcurrentHashMap", "java.util.concurrent.ConcurrentHashMap",
-	}
-
-	collectionClassIds := make(map[uint64]string)
-	for cid, ci := range a.heap.Classes {
-		for _, pattern := range collectionPatterns {
-			if ci.ClassName == pattern {
-				collectionClassIds[cid] = ci.ClassName
-			}
-		}
-	}
-
-	totalHeap := a.totalHeapSize()
-
-	for objId, obj := range a.heap.Objects {
-		className, isCollection := collectionClassIds[obj.ClassId]
-		if !isCollection {
-			continue
-		}
-
-		report.TotalCollections++
-
-		waste := types.CollectionWaste{
-			ObjectId:  objId,
-			ClassName: className,
-			Size:      obj.Size,
-		}
-
-		// Estimate collection utilization based on object size
-		// Empty collections typically have a minimal size (just the object header + fields)
-		// Collections with default capacity but no elements waste space
-		if obj.Size <= 48 { // Minimal empty collection size
-			waste.WasteType = "empty"
-			waste.WastedBytes = obj.Size
-			report.EmptyCollections++
-			report.TotalWastedBytes += waste.WastedBytes
-			report.Collections = append(report.Collections, waste)
-		} else if obj.Size > 256 && len(obj.References) == 0 {
-			// Large collection with no outgoing references — likely oversized
-			waste.WasteType = "oversized"
-			waste.WastedBytes = obj.Size / 2 // estimate 50% waste
-			report.OversizedCollections++
-			report.TotalWastedBytes += waste.WastedBytes
-			report.Collections = append(report.Collections, waste)
-		}
-	}
-
-	if totalHeap > 0 {
-		report.WastedPercent = float64(report.TotalWastedBytes) / float64(totalHeap) * 100
-	}
-
-	// Sort by wasted bytes descending
-	sort.Slice(report.Collections, func(i, j int) bool {
-		return report.Collections[i].WastedBytes > report.Collections[j].WastedBytes
-	})
-
-	return report
+// liveHeapSize is totalHeapSize without the unreachable objects.
+func (a *MemoryAnalyzer) liveHeapSize() int64 {
+	_, garbage := a.graph().Unreachable()
+	return a.totalHeapSize() - garbage
 }
 
 // AnalyzeMemoryByClass computes a "where memory goes" breakdown by class
@@ -343,8 +235,7 @@ func (a *MemoryAnalyzer) AnalyzeMemoryByClass() *types.MemoryByClassReport {
 
 	// Aggregate per class straight from class stats so the breakdown includes
 	// instances (InstanceSize), object arrays AND primitive arrays (ArrayBytes) —
-	// iterating a.heap.Objects would miss arrays and make the percentages a share
-	// of instance memory rather than the whole heap.
+	// all of which are part of the percentages' base.
 	entries := make([]types.ClassMemoryEntry, 0, len(a.heap.Classes))
 	for _, ci := range a.heap.Classes {
 		shallow := ci.InstanceSize + ci.ArrayBytes
@@ -373,7 +264,10 @@ func (a *MemoryAnalyzer) AnalyzeMemoryByClass() *types.MemoryByClassReport {
 
 	// Sort by shallow bytes descending
 	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].ShallowBytes > entries[j].ShallowBytes
+		if entries[i].ShallowBytes != entries[j].ShallowBytes {
+			return entries[i].ShallowBytes > entries[j].ShallowBytes
+		}
+		return entries[i].ClassName < entries[j].ClassName
 	})
 
 	return &types.MemoryByClassReport{
@@ -541,44 +435,23 @@ func (a *MemoryAnalyzer) AnalyzeBoxedNumbers() *types.BoxedNumberReport {
 		"java.lang.Boolean":   1,
 	}
 
-	// Build classId -> (className, primitiveSize) mapping
-	type boxedInfo struct {
-		className     string
-		primitiveSize int64
-	}
-	boxedClassIds := make(map[uint64]boxedInfo)
-	for cid, ci := range a.heap.Classes {
-		if primSize, ok := boxedTypes[ci.ClassName]; ok {
-			// Normalize class name for display
-			displayName := ci.ClassName
-			displayName = strings.ReplaceAll(displayName, "/", ".")
-			boxedClassIds[cid] = boxedInfo{displayName, primSize}
-		}
-	}
-
-	// Count objects per boxed type
-	typeCounts := make(map[string]*types.BoxedNumberEntry)
-	for _, obj := range a.heap.Objects {
-		info, isBoxed := boxedClassIds[obj.ClassId]
-		if !isBoxed {
+	byType := make(map[string]*types.BoxedNumberEntry)
+	for _, ci := range a.heap.Classes {
+		primSize, ok := boxedTypes[ci.ClassName]
+		if !ok || ci.InstanceCount == 0 {
 			continue
 		}
-
-		report.TotalCount++
-		report.TotalBytes += obj.Size
-
-		entry, exists := typeCounts[info.className]
-		if !exists {
-			entry = &types.BoxedNumberEntry{
-				ClassName: info.className,
-			}
-			typeCounts[info.className] = entry
+		name := normalizeName(ci.ClassName)
+		if byType[name] == nil {
+			byType[name] = &types.BoxedNumberEntry{ClassName: name}
 		}
-		entry.Count++
-		entry.Bytes += obj.Size
-
+		n := int(ci.InstanceCount)
+		byType[name].Count += n
+		byType[name].Bytes += ci.InstanceSize
+		report.TotalCount += n
+		report.TotalBytes += ci.InstanceSize
 		// Waste = object size - primitive size (the overhead of boxing)
-		report.WastedBytes += obj.Size - info.primitiveSize
+		report.WastedBytes += ci.InstanceSize - int64(n)*primSize
 	}
 
 	if totalHeap > 0 {
@@ -586,11 +459,15 @@ func (a *MemoryAnalyzer) AnalyzeBoxedNumbers() *types.BoxedNumberReport {
 	}
 
 	// Collect and sort by byte count descending
-	for _, entry := range typeCounts {
+	for _, entry := range byType {
 		report.ByType = append(report.ByType, *entry)
 	}
 	sort.Slice(report.ByType, func(i, j int) bool {
-		return report.ByType[i].Bytes > report.ByType[j].Bytes
+		x, y := &report.ByType[i], &report.ByType[j]
+		if x.Bytes != y.Bytes {
+			return x.Bytes > y.Bytes
+		}
+		return x.ClassName < y.ClassName
 	})
 
 	return report

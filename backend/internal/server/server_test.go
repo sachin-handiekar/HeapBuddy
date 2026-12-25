@@ -46,9 +46,15 @@ func TestSweepStaleTempFiles(t *testing.T) {
 }
 
 // TestServeGracefulShutdown checks that cancelling the context drains and stops
-// the server, returning nil (not an error).
+// the server, returning nil (not an error), and deletes the retained dumps.
 func TestServeGracefulShutdown(t *testing.T) {
-	s := New(WithTempDir(t.TempDir()))
+	dir := t.TempDir()
+	s := New(WithTempDir(dir))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, newAPIUploadRequest(t, sampleDump))
+	if left, _ := os.ReadDir(dir); rec.Code != http.StatusOK || len(left) == 0 {
+		t.Fatalf("upload = %d, %d files", rec.Code, len(left))
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	done := make(chan error, 1)
@@ -64,5 +70,8 @@ func TestServeGracefulShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("server did not shut down within 5s of cancellation")
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 0 {
+		t.Errorf("%d files left in the temp dir", len(left))
 	}
 }

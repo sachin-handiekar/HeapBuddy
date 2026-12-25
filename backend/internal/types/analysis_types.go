@@ -1,11 +1,15 @@
 package types
 
+// MaxListed bounds the detail lists of a report. Counts and totals always cover
+// everything; only the listing of the smallest entries is cut.
+const MaxListed = 10_000
+
 // DuplicateStringGroup represents a group of String instances with the same value
 type DuplicateStringGroup struct {
 	Value       string
 	Count       int
-	WastedBytes int64 // (Count - 1) * size per instance
-	Instances   []uint64
+	WastedBytes int64    // (Count - 1) * size per instance
+	Instances   []uint64 // the first MaxListed ones
 }
 
 // DuplicateStringReport is the result of duplicate string analysis
@@ -22,6 +26,7 @@ type DuplicateStringReport struct {
 type DuplicateObjectGroup struct {
 	ClassName   string
 	ClassId     uint64
+	Length      int // elements per array
 	Count       int
 	WastedBytes int64
 	SampleIds   []uint64
@@ -56,6 +61,15 @@ type CollectionWasteReport struct {
 	TotalWastedBytes     int64
 	WastedPercent        float64
 	Collections          []CollectionWaste
+	ByClass              []CollectionClassWaste // covers all collections
+}
+
+// CollectionClassWaste sums the waste of one class's collections of one WasteType.
+type CollectionClassWaste struct {
+	ClassName   string
+	WasteType   string
+	Count       int
+	WastedBytes int64
 }
 
 // GCRootGroup represents objects reachable from a specific GC root type
@@ -164,9 +178,41 @@ type ArrayWasteReport struct {
 	HumongousCount    int64
 	HumongousBytes    int64
 	LargestArrayBytes int64
+	SparseByType      []SparseArrayType // by bytes, descending
+}
+
+// SparseArrayType totals the sparse arrays of one element type.
+type SparseArrayType struct {
+	ClassName    string // e.g. "byte[]"
+	Count        int64
+	Bytes        int64 // of the contents, as in SparseBytes; headers would remain
+	LargestID    uint64
+	LargestBytes int64 // with its header
+}
+
+// LeakSuspect is a dominator-tree finding: one object, or many sibling objects
+// of one class, that exclusively keeps a large part of the heap alive.
+type LeakSuspect struct {
+	ObjectID      uint64 // the object, or the largest of the group
+	ClassName     string
+	IsClass       bool // the retainer is a class, through its static fields
+	IsLoader      bool // the retainer is a leaked class loader; see Path
+	Path          []ChainStep
+	Count         int // 1 for a single object; group size otherwise
+	RetainedBytes int64
+	Percent       float64
+	// The accumulation point is where the retained memory fans out: following
+	// the largest child down from the suspect, the last object still holding
+	// most of it. This is usually the overgrown collection itself.
+	AccumulationID       uint64
+	AccumulationClass    string
+	AccumulationRetained int64
+	AccumulationChildren int
 }
 
 type FullAnalysisReport struct {
+	Threads          []ThreadInfo
+	ClassLoaders     []ClassLoaderInfo
 	DuplicateStrings *DuplicateStringReport
 	DuplicateObjects *DuplicateObjectReport
 	CollectionWaste  *CollectionWasteReport
@@ -177,5 +223,15 @@ type FullAnalysisReport struct {
 	ArrayWaste       *ArrayWasteReport
 	TopIssues        *TopIssuesReport
 	Recommendations  []Recommendation
+	LeakSuspects     []LeakSuspect
 	TotalHeapUsed    int64
+
+	// Objects no GC root reaches, even through soft or weak references. They are
+	// part of TotalHeapUsed, and the next full garbage collection frees them.
+	UnreachableObjects int64
+	UnreachableBytes   int64
 }
+
+// LiveBytes is the heap in use without the unreachable objects. What something
+// retains is measured against it.
+func (r *FullAnalysisReport) LiveBytes() int64 { return r.TotalHeapUsed - r.UnreachableBytes }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
+	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
 // Bundle is everything computed for one analyzed dump, served across the report
@@ -26,13 +27,17 @@ type Bundle struct {
 	Report HeapReport
 	Wasted *WastedDetail
 
+	Threads      *ThreadsView
+	ClassLoaders *ClassLoadersView
+
 	// Inputs retained so the interactive views can be built on demand.
-	dumpPath  string        // the analyzed dump, kept until eviction (see cleanup)
-	cleanup   func()        // removes dumpPath if the store owns it; nil otherwise
-	graphPath string        // serialized graph cache (see SetGraphFile); "" = none
-	debug     bool          // parser debug flag for lazy re-parses
-	totalHeap int64         // heap size, for dominator percentages
-	suspects  []LeakSuspect // leak-suspect list (cheap, from aggregates)
+	dumpPath  string // the analyzed dump, kept until eviction (see cleanup)
+	cleanup   func() // removes dumpPath if the store owns it; nil otherwise
+	tempDir   string
+	graphPath string              // serialized graph cache (see SetGraphFile); "" = none
+	debug     bool                // parser debug flag for lazy re-parses
+	totalHeap int64               // live heap size, for dominator percentages
+	suspects  []types.LeakSuspect // expanded into leak cards on demand
 
 	// buildGate, when set, is consulted before a lazy dump re-parse. It returns
 	// a release func on success, or an error (typically ErrServerBusy) when the
@@ -89,11 +94,9 @@ func WithMaxSize(n int) StoreOption {
 	return func(s *Store) { s.maxSize = n }
 }
 
-// DefaultMaxReports caps retained reports by default. Each report keeps the whole
-// object graph (and dominator tree) alive — potentially gigabytes for a large
-// dump — so this is deliberately small: the bound on retained memory is roughly
-// this count times the per-dump graph size. Raise it with WithMaxSize if you have
-// the RAM and analyze many dumps in a session.
+// DefaultMaxReports caps retained reports by default. Each report keeps its dump
+// and graph cache on disk — potentially many gigabytes — so this is deliberately
+// small. Raise it with WithMaxSize if you have the space.
 const DefaultMaxReports = 8
 
 // DefaultMaxAge is how long a report is retained after creation.
@@ -143,6 +146,16 @@ func (s *Store) Get(id string) (*Bundle, bool) {
 	return b, true
 }
 
+// Close drops every report and deletes its files, for server shutdown.
+func (s *Store) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, b := range s.reports {
+		delete(s.reports, id)
+		b.close()
+	}
+}
+
 func (s *Store) expiredLocked(b *Bundle) bool {
 	return s.maxAge > 0 && s.now().Sub(b.CreatedAt) > s.maxAge
 }
@@ -174,9 +187,10 @@ func (s *Store) evictLocked() {
 	}
 }
 
-// newID returns a short, URL-safe, unguessable report id (e.g. "rpt_9f3a2b1c").
+// newID returns a short, URL-safe, unguessable report id (e.g. "rpt_9f3a…"). The id is
+// the only thing protecting a report, so it carries 128 bits.
 func newID() string {
-	var b [4]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand failure is effectively impossible; fall back to time.
 		return "rpt_" + hex.EncodeToString([]byte(time.Now().Format("150405")))

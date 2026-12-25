@@ -9,6 +9,8 @@ const TIPS = {
     "Call String.intern() on frequently-repeated values, share constants, or run with -XX:+UseStringDeduplication.",
   arrays:
     "Deduplicate identical byte[] / char[] payloads (e.g. via a flyweight cache) or store them as shared constants.",
+  sparse:
+    "Allocate buffers at the size actually needed, grow them on demand, or share them through a bounded pool.",
   collections:
     "Initialise collections with the right capacity, or use immutable empty / single-element variants (List.of(), Map.of()).",
   boxed:
@@ -17,7 +19,13 @@ const TIPS = {
     "Group small objects into arrays / records, use value-based classes, or enable -XX:+UseCompressedOops if you're > 32 GB.",
 };
 
-export function WastedMemory({ reportId }: { reportId: string }) {
+export function WastedMemory({
+  reportId,
+  onInspect,
+}: {
+  reportId: string;
+  onInspect: (t: { className: string; identityHash?: string }) => void;
+}) {
   const { data, isLoading } = useQuery({
     queryKey: ["wasted", reportId],
     queryFn: () => api.getWastedDetail(reportId),
@@ -37,7 +45,7 @@ export function WastedMemory({ reportId }: { reportId: string }) {
 
       {isLoading || !data ? (
         <div className="space-y-4">
-          {[0, 1, 2, 3, 4].map((i) => (
+          {[0, 1, 2, 3, 4, 5].map((i) => (
             <Skeleton key={i} className="h-64 w-full rounded-xl" />
           ))}
         </div>
@@ -70,6 +78,27 @@ export function WastedMemory({ reportId }: { reportId: string }) {
               <span key="t" className="font-mono text-muted-foreground">
                 {d.type} · {d.length}
               </span>,
+              formatNumber(d.count),
+              formatBytes(d.wastedBytes),
+            ])}
+          />
+          <WastedSection
+            title="Empty and Sparse Arrays"
+            subtitle="Primitive arrays of 1 KB or more that consist almost entirely of zeros."
+            tip={TIPS.sparse}
+            total={sum(data.sparseArrays, "wastedBytes")}
+            columns={["Type", "Largest", "Occurrences", "Wasted"]}
+            rows={sorted(data.sparseArrays).map((d) => [
+              <span key="t" className="font-mono text-foreground/90">
+                {d.type}
+              </span>,
+              <button
+                key="l"
+                onClick={() => onInspect({ className: d.type, identityHash: d.largestId })}
+                className="font-mono text-[color:var(--accent-violet)] hover:underline"
+              >
+                {formatBytes(d.largestBytes)}
+              </button>,
               formatNumber(d.count),
               formatBytes(d.wastedBytes),
             ])}

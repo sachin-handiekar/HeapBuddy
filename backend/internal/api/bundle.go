@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"runtime"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
 	"github.com/sachin-handiekar/HeapBuddy/internal/pipeline"
@@ -20,6 +21,13 @@ func (b *Bundle) SetBuildGate(gate func() (release func(), err error)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.buildGate = gate
+}
+
+// SetTempDir sets the directory for the working files of a re-parse.
+func (b *Bundle) SetTempDir(dir string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tempDir = dir
 }
 
 // SetGraphFile records the path of the serialized graph cache written at
@@ -72,7 +80,7 @@ func (b *Bundle) graphLocked() (*analysis.ReferenceGraph, error) {
 		}
 		defer release()
 	}
-	g, err := pipeline.LoadGraph(b.dumpPath, b.debug)
+	g, err := pipeline.LoadGraph(b.dumpPath, pipeline.Options{Debug: b.debug, TempDir: b.tempDir})
 	if err != nil {
 		b.graphErr = err
 		return nil, err
@@ -91,7 +99,12 @@ func (b *Bundle) Dominators() (*analysis.DominatorTree, error) {
 		return nil, err
 	}
 	if b.dominators == nil {
-		b.dominators = analysis.NewDominatorTree(g, b.totalHeap)
+		// Not memoized on failure: a full temp disk can be transient.
+		dt, err := pipeline.Dominators(g, b.totalHeap)
+		if err != nil {
+			return nil, err
+		}
+		b.dominators = dt
 	}
 	return b.dominators, nil
 }
@@ -99,6 +112,7 @@ func (b *Bundle) Dominators() (*analysis.DominatorTree, error) {
 // LeakDetails returns the per-suspect retention-chain cards, building the graph on
 // first use. Cached thereafter.
 func (b *Bundle) LeakDetails() ([]LeakSuspectDetail, error) {
+	defer runtime.KeepAlive(b) // see analysis.ReferenceGraph
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	g, err := b.graphLocked()

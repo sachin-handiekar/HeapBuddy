@@ -8,19 +8,27 @@ package api
 
 // HeapReportSummary is the high-level overview shown on the report landing view.
 type HeapReportSummary struct {
-	ID                string `json:"id"`
-	Filename          string `json:"filename"`
-	SizeBytes         int64  `json:"sizeBytes"`
-	CreatedAt         string `json:"createdAt"`
-	TotalObjects      int64  `json:"totalObjects"`
-	TotalClasses      int64  `json:"totalClasses"`
-	HeapUsedBytes     int64  `json:"heapUsedBytes"`
-	HeapCapacityBytes int64  `json:"heapCapacityBytes"`
-	GCRoots           int64  `json:"gcRoots"`
-	Threads           int    `json:"threads"`
-	LeakSuspects      int    `json:"leakSuspects"`
-	JVMVersion        string `json:"jvmVersion"`
-	WastedBytes       int64  `json:"wastedBytes"`
+	ID           string `json:"id"`
+	Filename     string `json:"filename"`
+	SizeBytes    int64  `json:"sizeBytes"`
+	CreatedAt    string `json:"createdAt"`
+	TotalObjects int64  `json:"totalObjects"`
+	TotalClasses int64  `json:"totalClasses"`
+	// HeapUsedBytes is everything in the dump. UnreachableBytes of it are garbage
+	// not yet collected; retained sizes are given as a percentage of the rest.
+	HeapUsedBytes      int64  `json:"heapUsedBytes"`
+	UnreachableBytes   int64  `json:"unreachableBytes"`
+	UnreachableObjects int64  `json:"unreachableObjects"`
+	HeapCapacityBytes  int64  `json:"heapCapacityBytes"`
+	GCRoots            int64  `json:"gcRoots"`
+	Threads            int    `json:"threads"`
+	LeakSuspects       int    `json:"leakSuspects"`
+	JVMVersion         string `json:"jvmVersion"`
+	WastedBytes        int64  `json:"wastedBytes"`
+	// ObjectLayout names the JVM object layout shallow sizes were computed with.
+	ObjectLayout string `json:"objectLayout"`
+	// Warnings explains why results may be incomplete; empty for a clean dump.
+	Warnings []string `json:"warnings"`
 }
 
 // HistogramEntry is one row of the class histogram.
@@ -31,9 +39,8 @@ type HistogramEntry struct {
 	RetainedBytes int64  `json:"retainedBytes"`
 }
 
-// DominatorEntry is a class-aggregated retained-size row. NOTE: in Phase 1 the
-// "retained" figure is the analyzer's reachable/shallow approximation, not a
-// true dominator-tree retained size (see docs/integration-analysis.md).
+// DominatorEntry is a class-aggregated retained-size row: what would be freed if
+// every instance of the class were removed.
 type DominatorEntry struct {
 	ClassName     string  `json:"className"`
 	RetainedBytes int64   `json:"retainedBytes"`
@@ -42,9 +49,8 @@ type DominatorEntry struct {
 	PercentOfHeap float64 `json:"percentOfHeap"`
 }
 
-// LeakSuspect is a single leak candidate. Phase 2 derives these heuristically
-// from the per-class memory breakdown (classes retaining an outsized share of
-// the heap); a true retention/dominator engine is still future work.
+// LeakSuspect is one object, or many objects of one class, that exclusively
+// keeps a large share of the heap alive according to the dominator tree.
 type LeakSuspect struct {
 	ID            string  `json:"id"`
 	Title         string  `json:"title"`
@@ -55,18 +61,19 @@ type LeakSuspect struct {
 	Description   string  `json:"description"`
 }
 
-// GcRootStep is one hop in a GC-root reference chain. Empty in Phase 2: building
-// real chains needs a reverse-reference graph, which is not implemented yet.
+// GcRootStep is one hop in a GC-root reference chain.
 type GcRootStep struct {
 	Label     string `json:"label"`
 	ClassName string `json:"className"`
 	Kind      string `json:"kind"`
 	Detail    string `json:"detail,omitempty"`
+	// IdentityHash identifies the object, or the class if the step is one.
+	IdentityHash string `json:"identityHash,omitempty"`
 }
 
 // LeakSuspectDetail is the expanded leak card shown on the Leak Suspects tab.
-// In Phase 2 RootChain is always empty (no reverse-reference graph) and
-// IdentityHash is unset (suspects are class-level, not per-object).
+// RootChain leads from a GC root to the accumulation point, which IdentityHash
+// identifies.
 type LeakSuspectDetail struct {
 	LeakSuspect
 	Problem           string       `json:"problem"`
@@ -74,6 +81,70 @@ type LeakSuspectDetail struct {
 	IdentityHash      string       `json:"identityHash"`
 	RootChain         []GcRootStep `json:"rootChain"`
 	Recommendation    string       `json:"recommendation"`
+}
+
+// LocalVariable is an object that a thread's stack refers to.
+type LocalVariable struct {
+	ID            string `json:"id"`
+	ClassName     string `json:"className"`
+	RetainedBytes int64  `json:"retainedBytes"`
+}
+
+// StackFrame is one frame of a thread's stack. Line is <= 0 if there is no line
+// number: -1 unknown, -2 compiled method, -3 native method.
+type StackFrame struct {
+	ClassName string          `json:"className"`
+	Method    string          `json:"method"`
+	Source    string          `json:"source"`
+	Line      int             `json:"line"`
+	Locals    []LocalVariable `json:"locals"`
+}
+
+// ThreadEntry is a live thread; its frames are listed innermost first. Locals are
+// references of its stack that belong to no known frame.
+type ThreadEntry struct {
+	ID            string          `json:"id"`
+	Name          string          `json:"name"`
+	ClassName     string          `json:"className"`
+	RetainedBytes int64           `json:"retainedBytes"`
+	PercentOfHeap float64         `json:"percentOfHeap"`
+	Frames        []StackFrame    `json:"frames"`
+	Locals        []LocalVariable `json:"locals"`
+}
+
+// ThreadsView is the response of GET /api/reports/:id/threads: the threads that
+// retain the most, and how many there are.
+type ThreadsView struct {
+	Total   int           `json:"total"`
+	Threads []ThreadEntry `json:"threads"`
+}
+
+// ClassLoaderEntry is a class loader that has defined classes. Leak is why it
+// looks leaked ("stopped", "duplicate"), or ""; if set, Path is the reference
+// chain from a GC root that keeps it loaded.
+type ClassLoaderEntry struct {
+	ID               string       `json:"id"` // "" for the bootstrap loader
+	ClassName        string       `json:"className"`
+	Name             string       `json:"name"`
+	ParentID         string       `json:"parentId"`
+	Classes          int          `json:"classes"`
+	Instances        int64        `json:"instances"`
+	InstanceBytes    int64        `json:"instanceBytes"`
+	RetainedBytes    int64        `json:"retainedBytes"`
+	PercentOfHeap    float64      `json:"percentOfHeap"`
+	DuplicateClasses int          `json:"duplicateClasses"`
+	Siblings         int          `json:"siblings"`
+	State            string       `json:"state"`
+	Leak             string       `json:"leak"`
+	Path             []GcRootStep `json:"path"`
+}
+
+// ClassLoadersView is the response of GET /api/reports/:id/classloaders. Loaders
+// that look leaked come first, then by retained size.
+type ClassLoadersView struct {
+	Total   int                `json:"total"`
+	Leaked  int                `json:"leaked"`
+	Loaders []ClassLoaderEntry `json:"loaders"`
 }
 
 // Features advertises which report sections the backend can actually serve, so
@@ -136,6 +207,16 @@ type InefficientCollectionEntry struct {
 	WastedBytes int64  `json:"wastedBytes"`
 }
 
+// SparseArrayEntry totals the mostly empty arrays of one type. LargestID is the
+// biggest of them, for the inspector.
+type SparseArrayEntry struct {
+	Type         string `json:"type"`
+	Count        int64  `json:"count"`
+	LargestID    string `json:"largestId"`
+	LargestBytes int64  `json:"largestBytes"`
+	WastedBytes  int64  `json:"wastedBytes"`
+}
+
 type BoxedNumberEntry struct {
 	Type         string `json:"type"`
 	SampleValues string `json:"sampleValues"`
@@ -154,6 +235,7 @@ type ObjectHeaderOverheadEntry struct {
 type WastedDetail struct {
 	DuplicateStrings       []DuplicateStringEntry       `json:"duplicateStrings"`
 	DuplicateArrays        []DuplicateArrayEntry        `json:"duplicateArrays"`
+	SparseArrays           []SparseArrayEntry           `json:"sparseArrays"`
 	InefficientCollections []InefficientCollectionEntry `json:"inefficientCollections"`
 	BoxedNumbers           []BoxedNumberEntry           `json:"boxedNumbers"`
 	ObjectHeaderOverhead   []ObjectHeaderOverheadEntry  `json:"objectHeaderOverhead"`
@@ -194,9 +276,8 @@ type InspectorRefNode struct {
 	IsRoot        bool   `json:"isRoot,omitempty"`
 }
 
-// InspectorData backs GET /api/reports/:id/inspect. retainedBytes mirrors
-// shallowBytes (no dominator-based retained size yet) and statics is always
-// empty (the parser does not retain static field data).
+// InspectorData backs GET /api/reports/:id/inspect. Statics is always empty (the
+// parser does not retain primitive static field data).
 type InspectorData struct {
 	ClassName     string             `json:"className"`
 	IdentityHash  string             `json:"identityHash"`

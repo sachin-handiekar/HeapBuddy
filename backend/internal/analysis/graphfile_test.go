@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -18,31 +19,31 @@ func graphFixture() *ReferenceGraph {
 		clsA, clsB, clsStr, clsArr            = 10, 11, 12, 13
 		clsRef, clsWeakRef, clsEntrySubOfWeak = 14, 15, 16
 	)
-	withRefs := func(o *Object, refs ...types.Reference) *Object {
+	withRefs := func(o *hproftest.HeapObject, refs ...types.Reference) *hproftest.HeapObject {
 		o.References = refs
 		return o
 	}
-	h := &HeapData{
-		Objects: map[uint64]*Object{
-			a: withRefs(&Object{ObjectId: a, ClassId: clsA, Size: 32},
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
+			a: withRefs(&hproftest.HeapObject{ObjectId: a, ClassId: clsA, Size: 32},
 				types.Reference{SourceId: a, TargetId: b, RefType: "next"},
 				types.Reference{SourceId: a, TargetId: arr, RefType: "items"}),
-			b: withRefs(&Object{ObjectId: b, ClassId: clsB, Size: 24},
+			b: withRefs(&hproftest.HeapObject{ObjectId: b, ClassId: clsB, Size: 24},
 				types.Reference{SourceId: b, TargetId: s1, RefType: "name"},
 				types.Reference{SourceId: b, TargetId: 999, RefType: "backing"}), // non-node target
 			c:  {ObjectId: c, ClassId: clsB, Size: 48},
 			s1: {ObjectId: s1, ClassId: clsStr, Size: 16},
 			s2: {ObjectId: s2, ClassId: clsStr, Size: 16},
-			weak: withRefs(&Object{ObjectId: weak, ClassId: clsEntrySubOfWeak, Size: 20},
+			weak: withRefs(&hproftest.HeapObject{ObjectId: weak, ClassId: clsEntrySubOfWeak, Size: 20},
 				types.Reference{SourceId: weak, TargetId: c, RefType: "referent"}),
 		},
-		ArrayObjects: map[uint64]*Object{
-			arr: withRefs(&Object{ObjectId: arr, ClassId: clsArr, Size: 64},
+		ArrayObjects: map[uint64]*hproftest.HeapObject{
+			arr: withRefs(&hproftest.HeapObject{ObjectId: arr, ClassId: clsArr, Size: 64},
 				types.Reference{SourceId: arr, TargetId: c, RefType: "[0]"},
 				types.Reference{SourceId: arr, TargetId: s2, RefType: "[1]"}),
 		},
-		StaticHolders: map[uint64]*Object{
-			holder: withRefs(&Object{ObjectId: holder, ClassId: clsA, Size: 0},
+		StaticHolders: map[uint64]*hproftest.HeapObject{
+			holder: withRefs(&hproftest.HeapObject{ObjectId: holder, ClassId: clsA, Size: 0},
 				types.Reference{SourceId: holder, TargetId: a, RefType: "static CACHE"}),
 		},
 		GCRoots: map[uint64]string{a: "thread", holder: "sticky class", weak: "thread"},
@@ -57,7 +58,7 @@ func graphFixture() *ReferenceGraph {
 			clsEntrySubOfWeak: {ClassName: "com/example/Entry", SuperClassId: clsWeakRef, InstanceCount: 1},
 		},
 	}
-	return NewReferenceGraph(h)
+	return NewReferenceGraph(h.Build())
 }
 
 // TestGraphFileRoundTrip writes the fixture graph to a cache file, loads it
@@ -127,6 +128,10 @@ func TestGraphFileRoundTrip(t *testing.T) {
 
 	if got, want := loaded.RetentionChain(3, 10, 1000), orig.RetentionChain(3, 10, 1000); !reflect.DeepEqual(got, want) {
 		t.Errorf("RetentionChain(3) = %+v, want %+v", got, want)
+	}
+
+	if !reflect.DeepEqual(loaded.reach, orig.reach) {
+		t.Errorf("reach = %v, want %v", loaded.reach, orig.reach)
 	}
 
 	const totalHeap = 200

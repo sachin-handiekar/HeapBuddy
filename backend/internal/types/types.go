@@ -22,71 +22,68 @@ type Reference struct {
 	RefType  string
 }
 
-// Object is a heap object node: its identity, class, shallow size, and outgoing
-// references. It is built by the parser and read by the analysis layer; both
-// share this single definition so the (large) object graph is held once and
-// referenced by pointer, never copied between layers.
-type Object struct {
-	ObjectId   uint64
-	ClassId    uint64
-	Size       int64
-	References []Reference
-	IsThread   bool
-}
-
-// StringInstance represents a String object in the heap
-type StringInstance struct {
-	ObjectId     uint64
-	Value        string
-	Size         int64
-	RetainedSize int64
-	References   []Reference
-}
-
-// StringAnalysis contains information about string usage and duplicates
-type StringAnalysis struct {
-	UniqueStrings    int
-	DuplicateStrings int
-	TotalWastedBytes int64
-	Duplicates       map[string][]StringInstance
-}
-
-// CollectionStats contains statistics about a Java collection
-type CollectionStats struct {
-	ObjectId     uint64
-	ClassId      uint64
-	ClassName    string
-	Size         int64
-	ElementCount int
-	Capacity     int
-	LoadFactor   float64
-	WastedSpace  int64
-	IsEmpty      bool
-	IsOversized  bool
-}
-
-// ThreadInfo contains information about a thread's memory usage
+// ThreadInfo describes one live thread and the memory only it keeps alive.
 type ThreadInfo struct {
 	ThreadId     uint64
 	ThreadName   string
-	ThreadState  string
-	StackSize    int64
-	LocalObjects []uint64
+	ClassName    string
 	RetainedSize int64
-	ThreadGroup  string
-	Priority     int
-	Daemon       bool
-	IsAlive      bool
+	// Frames is the stack when the dump was taken, innermost frame first. Locals
+	// are references held by the thread's stack outside any known frame.
+	Frames []StackFrame
+	Locals []LocalVariable
 }
 
-// ThreadAnalysis contains the results of thread memory analysis
-type ThreadAnalysis struct {
-	Threads        map[uint64]*ThreadInfo
-	TotalThreads   int
-	ActiveThreads  int
-	DaemonThreads  int
-	TotalStackSize int64
-	TotalRetained  int64
+// StackFrame is a frame of a thread's stack.
+type StackFrame struct {
+	ClassName string // dotted
+	Method    string
+	Source    string // file name, or ""
+	Line      int    // <= 0: unknown (-1), compiled (-2) or native (-3) method
+	Locals    []LocalVariable
+}
+
+// LocalVariable is an object that a stack frame refers to. HPROF doesn't record
+// variable names.
+type LocalVariable struct {
+	ObjectId     uint64
+	ClassName    string
+	RetainedSize int64
+}
+
+// ClassLoaderInfo describes a class loader that has defined classes.
+type ClassLoaderInfo struct {
+	ObjectId      uint64 // 0 for the bootstrap loader
+	ClassName     string
+	Name          string // the loader's name field, or ""
+	ParentId      uint64
+	ClassCount    int
+	InstanceCount int64 // instances of its classes
+	InstanceBytes int64
+	RetainedSize  int64 // everything freed if the loader were unloaded
+	// DuplicateClasses counts its classes that another loader of the same type
+	// has defined too; Siblings is the number of those loaders.
+	DuplicateClasses int
+	Siblings         int
+	// State is the lifecycle state of a Tomcat web application loader.
+	State string
+	// Leak says why the loader looks leaked: "stopped", "duplicate" or "".
+	Leak string
+	// Path is why it is still loaded: a chain from a GC root. Only for Leak.
+	Path []ChainStep
+}
+
+// ChainStep is one node in a retention chain, ordered root -> leaf. Field is the
+// field by which this node holds the next step; it is empty for the leaf. IsRoot
+// marks the top of the chain (a GC root, or the highest node reached before the
+// search bounds were hit).
+type ChainStep struct {
+	ObjectID  uint64
+	ClassName string // dotted (java.lang.String)
+	IsClass   bool   // the node is the class itself, not an instance
+	Field     string
+	IsRoot    bool
+	RootType  string // GC-root type label when IsRoot and it is a tagged root; else ""
 }
 
 // RetentionChain represents a chain of object references

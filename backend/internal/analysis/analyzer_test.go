@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/parser"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
@@ -28,14 +29,14 @@ func sampleHPROFPath(t *testing.T) string {
 // TestAnalyzeObjectHeaders checks per-object header overhead: 12 B per instance,
 // 16 B per array (heap < 32 GiB), summed and expressed as a % of total heap.
 func TestAnalyzeObjectHeaders(t *testing.T) {
-	heap := &HeapData{
-		Objects: map[uint64]*Object{},
+	heap := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{},
 		Classes: map[uint64]types.ClassInfo{
 			1: {ClassName: "com/x/A", InstanceCount: 2, InstanceSize: 200},
 			2: {ClassName: "byte[]", InstanceCount: 3, ArrayBytes: 300, IsArray: true},
 		},
 	}
-	rep := NewAnalyzer(heap).AnalyzeObjectHeaders()
+	rep := NewAnalyzer(heap.Build()).AnalyzeObjectHeaders()
 
 	if want := int64(2*12 + 3*16); rep.OverheadBytes != want { // 24 + 48 = 72
 		t.Fatalf("overhead = %d, want %d", rep.OverheadBytes, want)
@@ -52,7 +53,7 @@ func TestAnalyzeObjectHeaders(t *testing.T) {
 // TestBuildTopIssues ranks issues by size and sums only the reclaimable ones
 // (object-header overhead is structural and excluded).
 func TestBuildTopIssues(t *testing.T) {
-	a := NewAnalyzer(&HeapData{Classes: map[uint64]types.ClassInfo{}})
+	a := NewAnalyzer((&hproftest.Heap{}).Build())
 	report := &types.FullAnalysisReport{
 		TotalHeapUsed:    1000,
 		ObjectHeaders:    &types.ObjectHeaderReport{OverheadBytes: 200}, // structural, 20%
@@ -92,76 +93,32 @@ func TestEndToEnd_AnalyzeAll(t *testing.T) {
 		t.Fatalf("Parse failed: %v", err)
 	}
 
-	// Build HeapData from parsed stats
-	heapData := &HeapData{
-		Objects:    make(map[uint64]*Object),
-		Strings:    stats.StringValues,
-		Classes:    make(map[uint64]types.ClassInfo),
-		References: make([]types.Reference, 0),
-		Threads:    make(map[uint64]types.ThreadInfo),
-	}
-	for id, info := range stats.Classes {
-		heapData.Classes[id] = *info
-	}
-	for id, obj := range stats.Objects {
-		heapData.Objects[id] = obj // parser already yields *types.Object; share it
-	}
-
-	analyzer := NewAnalyzer(heapData)
-
-	t.Run("AnalyzeStrings", func(t *testing.T) {
-		result, err := analyzer.AnalyzeStrings()
-		if err != nil {
-			t.Fatalf("AnalyzeStrings failed: %v", err)
-		}
-		if result == nil {
-			t.Fatal("AnalyzeStrings returned nil")
-		}
-		if result.UniqueStrings < 0 {
-			t.Errorf("UniqueStrings should be >= 0, got %d", result.UniqueStrings)
-		}
-		t.Logf("Strings: %d unique, %d wasted bytes, %d duplicate groups",
-			result.UniqueStrings, result.TotalWastedBytes, len(result.Duplicates))
-	})
-
-	t.Run("AnalyzeCollections", func(t *testing.T) {
-		result, err := analyzer.AnalyzeCollections()
-		if err != nil {
-			t.Fatalf("AnalyzeCollections failed: %v", err)
-		}
-		if result == nil {
-			t.Fatal("AnalyzeCollections returned nil")
-		}
-		t.Logf("Collections: %d found", len(result))
-	})
+	analyzer := NewAnalyzer(stats.Heap)
+	defer analyzer.Close()
 
 	t.Run("AnalyzeThreads", func(t *testing.T) {
-		result, err := analyzer.AnalyzeThreads()
-		if err != nil {
-			t.Fatalf("AnalyzeThreads failed: %v", err)
+		threads := analyzer.AnalyzeThreads()
+		if len(threads) == 0 {
+			t.Fatal("expected live threads")
 		}
-		if result == nil {
-			t.Fatal("AnalyzeThreads returned nil")
+		names := map[string]bool{}
+		for _, th := range threads {
+			names[th.ThreadName] = true
+			if th.RetainedSize <= 0 {
+				t.Errorf("thread %q retains %d bytes", th.ThreadName, th.RetainedSize)
+			}
 		}
-		if result.TotalThreads < 0 {
-			t.Errorf("TotalThreads should be >= 0, got %d", result.TotalThreads)
+		if !names["main"] {
+			t.Errorf("no thread named main in %v", names)
 		}
-		if result.ActiveThreads > result.TotalThreads {
-			t.Errorf("ActiveThreads (%d) > TotalThreads (%d)",
-				result.ActiveThreads, result.TotalThreads)
-		}
-		t.Logf("Threads: %d total, %d active, %d daemon",
-			result.TotalThreads, result.ActiveThreads, result.DaemonThreads)
 	})
 
 	t.Run("FindRetentionChains", func(t *testing.T) {
 		candidates := make([]uint64, 0)
-		for id, obj := range heapData.Objects {
-			if obj.Size > 1024 {
-				candidates = append(candidates, id)
-				if len(candidates) >= 5 {
-					break
-				}
+		g := analyzer.Graph()
+		for i, size := range g.sizes {
+			if size > 1024 && len(candidates) < 5 {
+				candidates = append(candidates, g.ids[i])
 			}
 		}
 		if len(candidates) == 0 {
@@ -218,7 +175,7 @@ func TestEndToEnd_AnalyzeAll(t *testing.T) {
 		if stats.ObjectCount <= 0 {
 			t.Fatalf("expected objects, got %d", stats.ObjectCount)
 		}
-		if len(heapData.Strings) > 0 {
+		if len(analyzer.Graph().strNode) > 0 {
 			t.Logf("Pipeline OK: %d objects, %d classes, %d strings",
 				stats.ObjectCount, len(stats.Classes), len(stats.StringMap))
 		}

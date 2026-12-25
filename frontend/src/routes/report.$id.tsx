@@ -13,6 +13,8 @@ import {
   FileSearch,
   Layers,
   Loader2,
+  ListTree,
+  Package,
   PanelLeftClose,
   PanelLeftOpen,
   Recycle,
@@ -59,6 +61,8 @@ import {
 } from "@/components/report/ObjectInspector";
 import { LeakSuspects } from "@/components/report/LeakSuspects";
 import { OqlConsole } from "@/components/report/OqlConsole";
+import { ClassLoaders } from "@/components/report/ClassLoaders";
+import { Threads } from "@/components/report/Threads";
 import { WastedMemory } from "@/components/report/WastedMemory";
 
 export const Route = createFileRoute("/report/$id")({
@@ -77,6 +81,8 @@ type Section =
   | "dominator"
   | "histogram"
   | "wasted"
+  | "threads"
+  | "classloaders"
   | "inspector"
   | "oql";
 
@@ -86,6 +92,8 @@ const SECTIONS: { id: Section; label: string; icon: typeof Boxes }[] = [
   { id: "dominator", label: "Dominator Tree", icon: Boxes },
   { id: "histogram", label: "Class Histogram", icon: Database },
   { id: "wasted", label: "Duplicates & Wasted", icon: Recycle },
+  { id: "threads", label: "Threads", icon: ListTree },
+  { id: "classloaders", label: "Class Loaders", icon: Package },
   { id: "inspector", label: "Object Inspector", icon: FileSearch },
   { id: "oql", label: "OQL Console", icon: Terminal },
 ];
@@ -150,6 +158,19 @@ function ReportPage() {
               </Alert>
             </div>
           ) : (
+            <>
+            {!!data?.summary.warnings?.length && (
+              <div className="mx-auto max-w-7xl px-4 pt-6 sm:px-6">
+                <Alert>
+                  <AlertTitle>Results may be incomplete</AlertTitle>
+                  <AlertDescription>
+                    {data.summary.warnings.map((w) => (
+                      <p key={w}>{w}</p>
+                    ))}
+                  </AlertDescription>
+                </Alert>
+              </div>
+            )}
             <SectionView
               reportId={id}
               section={section}
@@ -163,6 +184,7 @@ function ReportPage() {
               onBack={handleBack}
               onForward={handleForward}
             />
+            </>
           )}
         </main>
       </div>
@@ -406,7 +428,13 @@ function SectionView({
     return <LeakSuspects reportId={reportId} onInspect={onInspect} />;
   }
   if (section === "wasted") {
-    return <WastedMemory reportId={reportId} />;
+    return <WastedMemory reportId={reportId} onInspect={onInspect} />;
+  }
+  if (section === "threads") {
+    return <Threads reportId={reportId} onInspect={onInspect} />;
+  }
+  if (section === "classloaders") {
+    return <ClassLoaders reportId={reportId} onInspect={onInspect} />;
   }
   if (section === "oql") {
     if (loading) return <SectionLoading />;
@@ -537,11 +565,15 @@ function StatRow({ report, loading }: { report: HeapReport | undefined; loading:
     {
       label: "Total heap size",
       value: s ? formatBytes(s.heapUsedBytes) : undefined,
-      sub: s ? `${formatPercent(heapPct, 0)} of ${formatBytes(s.heapCapacityBytes)}` : undefined,
+      sub: !s
+        ? undefined
+        : s.unreachableBytes > 0
+          ? `${formatBytes(s.heapUsedBytes - s.unreachableBytes)} live, ${formatBytes(s.unreachableBytes)} garbage`
+          : `${formatPercent(heapPct, 0)} of ${formatBytes(s.heapCapacityBytes)}`,
     },
     {
       label: "Live objects",
-      value: s ? formatNumber(s.totalObjects) : undefined,
+      value: s ? formatNumber(s.totalObjects - s.unreachableObjects) : undefined,
       sub: s ? `${formatNumber(s.gcRoots)} GC roots` : undefined,
     },
     {
@@ -832,6 +864,7 @@ function LeakSuspectsPreview({ data, loading }: { data: LeakSuspect[]; loading: 
 const WASTED_LABEL: Record<WastedCategory["kind"], string> = {
   "duplicate-strings": "Duplicate strings",
   "duplicate-arrays": "Duplicate arrays",
+  "sparse-arrays": "Empty and sparse arrays",
   "inefficient-collections": "Inefficient collections",
   "boxed-numbers": "Boxed numbers",
 };

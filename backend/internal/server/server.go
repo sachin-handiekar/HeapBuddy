@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/api"
+	"github.com/sachin-handiekar/HeapBuddy/internal/offheap"
 )
 
 // DefaultMaxUploadBytes is the default cap on an uploaded heap dump. Heap dumps
@@ -41,8 +42,8 @@ const tempFilePattern = "heapbuddy-*.hprof"
 const graphCachePattern = "heapbuddy-*.hbgraph"
 
 // DefaultMaxConcurrentAnalyses bounds how many dumps are analyzed at once. Each
-// analysis holds the whole object graph in memory, so a few concurrent large
-// dumps can exhaust RAM; excess requests get a 429. Override with
+// analysis needs working files of about 2.5 times the dump's size and is much slower
+// when the page cache can't hold them; excess requests get a 429. Override with
 // WithMaxConcurrentAnalyses.
 const DefaultMaxConcurrentAnalyses = 2
 
@@ -244,6 +245,7 @@ func (s *Server) ListenAndServe(addr string) error {
 // the shutdown begins. It is the testable core of ListenAndServe.
 func (s *Server) serve(ctx context.Context, addr string, onShutdown func()) error {
 	s.sweepStaleTempFiles()
+	defer s.store.Close() // don't leave dumps behind
 	httpSrv := &http.Server{
 		Addr:              addr,
 		Handler:           s.Handler(),
@@ -279,7 +281,7 @@ func (s *Server) sweepStaleTempFiles() {
 		dir = os.TempDir()
 	}
 	var matches []string
-	for _, pattern := range []string{tempFilePattern, graphCachePattern + "*"} {
+	for _, pattern := range []string{tempFilePattern, graphCachePattern + "*", offheap.FilePattern} {
 		found, err := filepath.Glob(filepath.Join(dir, pattern))
 		if err != nil {
 			continue

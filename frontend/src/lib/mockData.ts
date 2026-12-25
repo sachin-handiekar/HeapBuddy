@@ -7,13 +7,21 @@ export interface HeapReportSummary {
   createdAt: string;
   totalObjects: number;
   totalClasses: number;
+  /** Everything in the dump, garbage included. */
   heapUsedBytes: number;
+  /** Garbage not yet collected: part of heapUsedBytes, 0 if there is none or it can't be told. */
+  unreachableBytes: number;
+  unreachableObjects: number;
   heapCapacityBytes: number;
   gcRoots: number;
   threads: number;
   leakSuspects: number;
   jvmVersion: string;
   wastedBytes: number;
+  /** JVM object layout the shallow sizes were computed with. */
+  objectLayout: string;
+  /** Why results may be incomplete (e.g. a truncated dump); empty when clean. */
+  warnings: string[];
 }
 
 export interface DominatorEntry {
@@ -51,6 +59,7 @@ export interface ClassBreakdownEntry {
 export type WastedCategoryKind =
   | "duplicate-strings"
   | "duplicate-arrays"
+  | "sparse-arrays"
   | "inefficient-collections"
   | "boxed-numbers";
 
@@ -93,12 +102,16 @@ export const mockReportSummary: HeapReportSummary = {
   totalObjects: 18_924_551,
   totalClasses: 24_178,
   heapUsedBytes: 1_204_383_104,
+  unreachableBytes: 96_468_992,
+  unreachableObjects: 1_204_118,
   heapCapacityBytes: 2_147_483_648,
   gcRoots: 4_281,
   threads: 64,
   leakSuspects: 3,
   jvmVersion: "OpenJDK 21.0.3+9 (Temurin)",
   wastedBytes: 87_456_000,
+  objectLayout: "64-bit, compressed oops",
+  warnings: [],
 };
 
 export const mockDominators: DominatorEntry[] = [
@@ -144,6 +157,13 @@ export const mockWasted: WastedCategory[] = [
     description: "Equal-content byte[] and char[] arrays held by multiple owners.",
     wastedBytes: 24_117_248,
     count: 12_804,
+  },
+  {
+    kind: "sparse-arrays",
+    title: "Empty and sparse arrays",
+    description: "Primitive arrays of 1 KB or more that consist almost entirely of zeros.",
+    wastedBytes: 4_390_912,
+    count: 76,
   },
   {
     kind: "inefficient-collections",
@@ -439,6 +459,7 @@ export interface GcRootStep {
   className: string;   // FQCN
   kind: "gc-root" | "field" | "array-element" | "thread-local" | "static" | "object";
   detail?: string;     // e.g. ".cache", "[42]"
+  identityHash?: string;
 }
 
 export interface LeakSuspectDetail extends LeakSuspect {
@@ -496,6 +517,188 @@ export const mockLeakDetails: LeakSuspectDetail[] = [
       "Intern frequently-repeated strings or use a shared constants object. Consider -XX:+UseStringDeduplication.",
   },
 ];
+
+/* ============================================================
+ * Threads and class loaders
+ * ============================================================ */
+
+export interface LocalVariable {
+  id: string;
+  className: string;
+  retainedBytes: number;
+}
+
+export interface StackFrame {
+  className: string;
+  method: string;
+  source: string; // file name, or ""
+  line: number; // <= 0: unknown (-1), compiled (-2) or native (-3) method
+  locals: LocalVariable[];
+}
+
+export interface ThreadEntry {
+  id: string;
+  name: string;
+  className: string;
+  retainedBytes: number;
+  percentOfHeap: number;
+  frames: StackFrame[]; // innermost first
+  locals: LocalVariable[]; // references of its stack outside any known frame
+}
+
+export interface ThreadsView {
+  total: number;
+  threads: ThreadEntry[];
+}
+
+export interface ClassLoaderEntry {
+  id: string; // "" for the bootstrap loader
+  className: string;
+  name: string;
+  parentId: string;
+  classes: number;
+  instances: number;
+  instanceBytes: number;
+  retainedBytes: number;
+  percentOfHeap: number;
+  duplicateClasses: number;
+  siblings: number;
+  state: string;
+  leak: "" | "stopped" | "duplicate";
+  path: GcRootStep[]; // what keeps it loaded, if it looks leaked
+}
+
+export interface ClassLoadersView {
+  total: number;
+  leaked: number;
+  loaders: ClassLoaderEntry[];
+}
+
+export const mockThreads: ThreadsView = {
+  total: 2,
+  threads: [
+    {
+      id: "0x7a3d2000",
+      name: "http-nio-8080-exec-3",
+      className: "java.lang.Thread",
+      retainedBytes: 18_874_368,
+      percentOfHeap: 1.5,
+      frames: [
+        {
+          className: "java.io.FileOutputStream",
+          method: "writeBytes",
+          source: "FileOutputStream.java",
+          line: -3,
+          locals: [],
+        },
+        {
+          className: "com.myapp.report.CsvExporter",
+          method: "export",
+          source: "CsvExporter.java",
+          line: 88,
+          locals: [
+            { id: "0x7a3d2100", className: "java.util.ArrayList", retainedBytes: 17_825_792 },
+            { id: "0x7a3d2200", className: "byte[]", retainedBytes: 1_048_576 },
+          ],
+        },
+      ],
+      locals: [],
+    },
+    {
+      id: "0x7a3d3000",
+      name: "scheduler-1",
+      className: "java.lang.Thread",
+      retainedBytes: 2_048,
+      percentOfHeap: 0,
+      frames: [
+        {
+          className: "jdk.internal.misc.Unsafe",
+          method: "park",
+          source: "Unsafe.java",
+          line: -3,
+          locals: [],
+        },
+      ],
+      locals: [],
+    },
+  ],
+};
+
+export const mockClassLoaders: ClassLoadersView = {
+  total: 3,
+  leaked: 1,
+  loaders: [
+    {
+      id: "0x5c001000",
+      className: "org.apache.catalina.loader.ParallelWebappClassLoader",
+      name: "",
+      parentId: "0x5c000100",
+      classes: 4_812,
+      instances: 90_211,
+      instanceBytes: 7_340_032,
+      retainedBytes: 58_720_256,
+      percentOfHeap: 4.7,
+      duplicateClasses: 4_812,
+      siblings: 1,
+      state: "DESTROYED",
+      leak: "stopped",
+      path: [
+        { label: "GC root: thread", className: "java.lang.Thread", kind: "gc-root" },
+        {
+          label: "Field",
+          className: "java.lang.ThreadLocal$ThreadLocalMap",
+          kind: "field",
+          detail: ".threadLocals",
+        },
+        { label: "Field", className: "com.myapp.web.RequestContext", kind: "field", detail: ".value" },
+        {
+          label: "Its class",
+          className: "com.myapp.web.RequestContext",
+          kind: "object",
+          detail: "<class>",
+        },
+        {
+          label: "Its class loader",
+          className: "org.apache.catalina.loader.ParallelWebappClassLoader",
+          kind: "object",
+          detail: "<class loader>",
+        },
+      ],
+    },
+    {
+      id: "0x5c002000",
+      className: "org.apache.catalina.loader.ParallelWebappClassLoader",
+      name: "",
+      parentId: "0x5c000100",
+      classes: 5_120,
+      instances: 412_008,
+      instanceBytes: 31_457_280,
+      retainedBytes: 471_859_200,
+      percentOfHeap: 37.5,
+      duplicateClasses: 4_812,
+      siblings: 1,
+      state: "STARTED",
+      leak: "",
+      path: [],
+    },
+    {
+      id: "",
+      className: "<bootstrap>",
+      name: "",
+      parentId: "",
+      classes: 2_304,
+      instances: 6_100_230,
+      instanceBytes: 734_003_200,
+      retainedBytes: 0,
+      percentOfHeap: 0,
+      duplicateClasses: 0,
+      siblings: 0,
+      state: "",
+      leak: "",
+      path: [],
+    },
+  ],
+};
 
 /* ============================================================
  * Object Inspector data
@@ -703,6 +906,15 @@ export interface InefficientCollectionEntry {
   wastedBytes: number;
 }
 
+/** Mostly empty arrays of one type; largestId is the biggest of them. */
+export interface SparseArrayEntry {
+  type: string; // "byte[]"
+  count: number;
+  largestId: string;
+  largestBytes: number;
+  wastedBytes: number;
+}
+
 export interface BoxedNumberEntry {
   type: string;           // "java.lang.Long"
   sampleValues: string;   // "1, 2, 3, 128, 4096"
@@ -720,6 +932,7 @@ export interface ObjectHeaderOverheadEntry {
 export interface WastedDetail {
   duplicateStrings: DuplicateStringEntry[];
   duplicateArrays: DuplicateArrayEntry[];
+  sparseArrays: SparseArrayEntry[];
   inefficientCollections: InefficientCollectionEntry[];
   boxedNumbers: BoxedNumberEntry[];
   objectHeaderOverhead: ObjectHeaderOverheadEntry[];
@@ -744,6 +957,10 @@ export const mockWastedDetail: WastedDetail = {
     { preview: "byte[256] ff d8 ff e0 00 10 …", type: "byte[]", length: 256, count: 2_048, wastedBytes: 524_288 },
     { preview: "char[16] 'application/json'", type: "char[]", length: 16, count: 18_432, wastedBytes: 589_824 },
     { preview: "byte[64] 00 00 00 00 …", type: "byte[]", length: 64, count: 9_216, wastedBytes: 589_824 },
+  ],
+  sparseArrays: [
+    { type: "byte[]", count: 64, largestId: "0x4f81920a", largestBytes: 1_048_592, wastedBytes: 4_194_304 },
+    { type: "char[]", count: 12, largestId: "0x4f82a010", largestBytes: 32_784, wastedBytes: 196_608 },
   ],
   inefficientCollections: [
     { className: "java.util.HashMap", pattern: "empty (capacity 16, size 0)", count: 14_336, wastedBytes: 1_146_880 },

@@ -1,8 +1,10 @@
 package analysis
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -28,8 +30,8 @@ func weakFixture() *ReferenceGraph {
 	ref := func(src, dst uint64, field string) types.Reference {
 		return types.Reference{SourceId: src, TargetId: dst, RefType: field}
 	}
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			hID: {ObjectId: hID, ClassId: clsHolder, Size: 10, References: []types.Reference{
 				ref(hID, entryID, "cacheEntry"), ref(hID, yID, "strongY"),
 			}},
@@ -59,7 +61,7 @@ func weakFixture() *ReferenceGraph {
 			clsImposter: {ClassName: "app/Imposter"},
 		},
 	}
-	return NewReferenceGraph(h)
+	return NewReferenceGraph(h.Build())
 }
 
 // The dominator tree must not attribute weakly-held objects to their Reference
@@ -144,7 +146,7 @@ func TestWeakEdgesStillVisibleInEdgeLists(t *testing.T) {
 // referenceKind must classify through arbitrary subclass depth and resist
 // cyclic superclass chains in corrupt dumps.
 func TestReferenceKindClassification(t *testing.T) {
-	classes := map[uint64]types.ClassInfo{
+	classes := map[uint64]*types.ClassInfo{
 		1: {ClassName: "java/lang/ref/Reference"},
 		2: {ClassName: "java/lang/ref/SoftReference", SuperClassId: 1},
 		3: {ClassName: "java/lang/ref/WeakReference", SuperClassId: 1},
@@ -168,5 +170,51 @@ func TestReferenceKindClassification(t *testing.T) {
 		if got := referenceKind(classes, id); got != k {
 			t.Errorf("referenceKind(%s) = %d, want %d", classes[id].ClassName, got, k)
 		}
+	}
+}
+
+// Garbage and weakly held objects don't keep anything alive, so their references
+// to a live object must not cost its owner the credit for it.
+func TestOnlyLiveObjectsRetainLiveObjects(t *testing.T) {
+	const root, owner, data, garbage, weakRef, cached = 1, 2, 3, 4, 5, 6
+	ref := func(src, dst uint64, field string) types.Reference {
+		return types.Reference{SourceId: src, TargetId: dst, RefType: field}
+	}
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
+			root: {ObjectId: root, ClassId: 10, Size: 1, References: []types.Reference{
+				ref(root, owner, "owner"), ref(root, weakRef, "cache"),
+			}},
+			owner:   {ObjectId: owner, ClassId: 10, Size: 10, References: []types.Reference{ref(owner, data, "data")}},
+			data:    {ObjectId: data, ClassId: 10, Size: 1000},
+			garbage: {ObjectId: garbage, ClassId: 10, Size: 50, References: []types.Reference{ref(garbage, data, "data")}},
+			weakRef: {ObjectId: weakRef, ClassId: 11, Size: 20, References: []types.Reference{ref(weakRef, cached, "referent")}},
+			cached:  {ObjectId: cached, ClassId: 10, Size: 70, References: []types.Reference{ref(cached, data, "data")}},
+		},
+		GCRoots: map[uint64]string{root: "thread"},
+		Classes: map[uint64]types.ClassInfo{
+			10: {ClassName: "app/Node"},
+			11: {ClassName: "java/lang/ref/WeakReference"},
+		},
+	}
+	g := NewReferenceGraph(h.Build())
+	dt := NewDominatorTree(g, 1101)
+	for id, want := range map[uint64]int64{root: 1031, owner: 1010, data: 1000, garbage: 50, weakRef: 20, cached: 70} {
+		if got := dt.Retained(id); got != want {
+			t.Errorf("Retained(%d) = %d, want %d", id, got, want)
+		}
+	}
+
+	if n, bytes := g.Unreachable(); n != 1 || bytes != 50 {
+		t.Errorf("Unreachable() = %d objects, %d bytes, want the garbage only: 1, 50", n, bytes)
+	}
+	// The chain leads to the live owner, though the garbage and the cached object
+	// are nearer to being roots: nothing holds them.
+	var chain []uint64
+	for _, step := range g.RetentionChain(data, 25, 1000) {
+		chain = append(chain, step.ObjectID)
+	}
+	if want := []uint64{root, owner, data}; !slices.Equal(chain, want) {
+		t.Errorf("RetentionChain(data) = %v, want %v", chain, want)
 	}
 }

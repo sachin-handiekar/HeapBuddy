@@ -54,8 +54,15 @@ func TestAPIAnalyzeAndFetch(t *testing.T) {
 	if len(report.Histogram) == 0 {
 		t.Error("expected a non-empty histogram")
 	}
-	if len(report.Wasted) != 4 {
-		t.Errorf("expected 4 wasted categories, got %d", len(report.Wasted))
+	var wastedSum, sparse int64
+	for _, w := range report.Wasted {
+		wastedSum += w.WastedBytes
+		if w.Kind == "sparse-arrays" {
+			sparse = w.WastedBytes
+		}
+	}
+	if len(report.Wasted) != 5 || wastedSum != report.Summary.WastedBytes || sparse == 0 {
+		t.Errorf("wasted = %+v, want 5 categories adding up to %d", report.Wasted, report.Summary.WastedBytes)
 	}
 
 	// 3. Granular endpoints
@@ -76,6 +83,12 @@ func TestAPIAnalyzeAndFetch(t *testing.T) {
 
 	var wasted api.WastedDetail
 	getJSON(t, handler, "/api/reports/"+result.ID+"/wasted", &wasted)
+	for _, a := range wasted.SparseArrays {
+		sparse -= a.WastedBytes
+	}
+	if sparse != 0 {
+		t.Errorf("sparse arrays = %+v, which misses the total by %d", wasted.SparseArrays, sparse)
+	}
 
 	// 4. Leak suspects (Phase 2): list + detail, and feature flags on the report.
 	var leaks []api.LeakSuspect
@@ -544,4 +557,43 @@ func newAPIUploadRequest(t *testing.T, path string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/api/analyze", body)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	return req
+}
+
+func TestAPIThreadsAndClassLoaders(t *testing.T) {
+	h := New().Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newAPIUploadRequest(t, sampleDump))
+	var res struct{ ID string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || res.ID == "" {
+		t.Fatalf("analyze: %d %s", rec.Code, rec.Body)
+	}
+
+	var threads api.ThreadsView
+	getJSON(t, h, "/api/reports/"+res.ID+"/threads", &threads)
+	if threads.Total != 7 || threads.Threads[0].Name != "main" {
+		t.Fatalf("threads = %+v", threads)
+	}
+	stack := threads.Threads[0].Frames
+	if len(stack) != 3 || stack[2].ClassName != "HeapDumpGenerator" || stack[2].Method != "main" || stack[2].Line != 30 {
+		t.Fatalf("main's stack = %+v", stack)
+	}
+	local := stack[2].Locals[0]
+	var data api.InspectorData
+	getJSON(t, h, "/api/reports/"+res.ID+"/inspect?class=x&hash="+local.ID, &data)
+	if data.ClassName != local.ClassName || data.RetainedBytes != local.RetainedBytes {
+		t.Errorf("inspected local = %+v, want %+v", data, local)
+	}
+	held := false
+	for _, ref := range data.Incoming {
+		held = held || ref.ID == threads.Threads[0].ID
+	}
+	if !held {
+		t.Errorf("the thread isn't among the holders of its local: %+v", data.Incoming)
+	}
+
+	var loaders api.ClassLoadersView
+	getJSON(t, h, "/api/reports/"+res.ID+"/classloaders", &loaders)
+	if loaders.Total != 2 || loaders.Leaked != 0 || loaders.Loaders[0].Name != "app" {
+		t.Errorf("class loaders = %+v", loaders)
+	}
 }

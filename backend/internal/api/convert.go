@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/parser"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
@@ -20,13 +21,6 @@ const (
 	maxDetailRows     = 200
 	classBreakdownKey = "Other"
 
-	// maxLeakSuspects caps how many classes we flag as leak candidates, and
-	// leakPercentFloor is the minimum share of the heap a class must hold to be
-	// flagged at all. MemoryByClass entries are sorted by size descending, so we
-	// can stop scanning once an entry drops below the floor.
-	maxLeakSuspects  = 8
-	leakPercentFloor = 1.0
-
 	// Bounds on the retention-chain search shown on each leak card.
 	maxChainDepth = 25
 	maxChainNodes = 50000
@@ -34,28 +28,27 @@ const (
 
 // BuildBundle converts the analyzer output and parse stats into the JSON DTOs the
 // frontend consumes. It builds only the headline report — summary, histogram,
-// waste, top issues, and the leak-suspect list — all from per-class aggregates;
-// it does NOT build the reference graph or dominator tree. Those are built lazily
-// from dumpPath when an interactive view is first requested (see Bundle).
+// waste, top issues, and the leak-suspect list — and does not hold the
+// reference graph or dominator tree. Those are loaded lazily when an interactive
+// view is first requested (see Bundle).
 //
 // dumpPath is the analyzed dump, retained for the bundle's lifetime so those views
 // can be built on demand; cleanup removes it on eviction (nil when the store does
 // not own the file, e.g. a user-supplied path). The report id is assigned later by
 // Store.Put.
 //
-// Retained sizes are a dominator-derived quantity, so the headline histogram and
-// per-class dominator table fall back to shallow size here; true retained sizes
-// surface in the Dominator Tree / OQL views, which trigger the lazy build.
+// Retained sizes and leak suspects come from the dominator tree the analysis pass
+// built; only their results are kept.
 func BuildBundle(filename string, sizeBytes int64, dumpPath string, cleanup func(), debug bool, enableAdvanced bool, stats *parser.HeapStats, report *types.FullAnalysisReport) *Bundle {
 	summary := buildSummary(filename, sizeBytes, stats, report, 0)
 
-	suspects := buildLeakSuspects(report)
+	suspects := buildLeakSuspects(report.LeakSuspects)
 	summary.LeakSuspects = len(suspects)
 
 	heapReport := HeapReport{
 		Summary:        summary,
-		Histogram:      buildHistogram(report, nil),
-		Dominators:     buildDominators(report, nil),
+		Histogram:      buildHistogram(report),
+		Dominators:     buildDominators(report),
 		ClassBreakdown: buildClassBreakdown(report),
 		Wasted:         buildWastedCategories(report),
 		LeakSuspects:   suspects,
@@ -73,13 +66,17 @@ func BuildBundle(filename string, sizeBytes int64, dumpPath string, cleanup func
 
 	// CreatedAt is stamped by Store.Put at insertion time.
 	return &Bundle{
-		Report:    heapReport,
-		Wasted:    buildWastedDetail(report),
+		Report: heapReport,
+		Wasted: buildWastedDetail(report),
+
+		Threads:      buildThreads(report.Threads, report.LiveBytes()),
+		ClassLoaders: buildClassLoaders(report.ClassLoaders, report.LiveBytes()),
+
 		dumpPath:  dumpPath,
 		cleanup:   cleanup,
 		debug:     debug,
-		totalHeap: summary.HeapUsedBytes,
-		suspects:  suspects,
+		totalHeap: report.LiveBytes(),
+		suspects:  report.LeakSuspects,
 	}
 }
 
@@ -90,25 +87,27 @@ func buildSummary(filename string, sizeBytes int64, stats *parser.HeapStats, rep
 	}
 
 	return HeapReportSummary{
-		Filename:          filename,
-		SizeBytes:         sizeBytes,
-		CreatedAt:         time.Now().UTC().Format(time.RFC3339),
-		TotalObjects:      stats.ObjectCount,
-		TotalClasses:      stats.ClassCount,
-		HeapUsedBytes:     stats.TotalBytes,
-		HeapCapacityBytes: capacity,
-		GCRoots:           int64(stats.GCRootCount),
-		Threads:           0, // thread analysis is a separate path, not wired yet
-		LeakSuspects:      leakSuspects,
-		JVMVersion:        jvmVersion(stats.SystemProps),
-		WastedBytes:       totalWasted(report),
+		Filename:           filename,
+		SizeBytes:          sizeBytes,
+		CreatedAt:          stats.CreationTime.UTC().Format(time.RFC3339), // when the dump was taken
+		TotalObjects:       stats.ObjectCount,
+		TotalClasses:       stats.ClassCount,
+		HeapUsedBytes:      stats.TotalBytes,
+		UnreachableBytes:   report.UnreachableBytes,
+		UnreachableObjects: report.UnreachableObjects,
+		HeapCapacityBytes:  capacity,
+		GCRoots:            int64(stats.GCRootCount),
+		Threads:            len(stats.ThreadRoots),
+		LeakSuspects:       leakSuspects,
+		JVMVersion:         jvmVersion(stats.SystemProps),
+		WastedBytes:        totalWasted(report),
+		ObjectLayout:       stats.Layout.Name,
+		Warnings:           append([]string{}, stats.Warnings...), // non-nil, for JSON
 	}
 }
 
 // buildHistogram maps the per-class memory breakdown to histogram rows.
-// retainedBytes is the true dominator-based class-retained size when available
-// (retainedByClass), falling back to shallow.
-func buildHistogram(report *types.FullAnalysisReport, retainedByClass map[string]int64) []HistogramEntry {
+func buildHistogram(report *types.FullAnalysisReport) []HistogramEntry {
 	out := []HistogramEntry{}
 	if report.MemoryByClass == nil {
 		return out
@@ -117,47 +116,38 @@ func buildHistogram(report *types.FullAnalysisReport, retainedByClass map[string
 		if i >= maxHistogram {
 			break
 		}
-		name := normalizeClassName(e.ClassName)
 		out = append(out, HistogramEntry{
-			ClassName:     name,
+			ClassName:     normalizeClassName(e.ClassName),
 			Instances:     int64(e.InstanceCount),
 			ShallowBytes:  e.ShallowBytes,
-			RetainedBytes: classRetained(retainedByClass, name, e.ShallowBytes),
+			RetainedBytes: e.RetainedBytes,
 		})
 	}
 	return out
 }
 
-func buildDominators(report *types.FullAnalysisReport, retainedByClass map[string]int64) []DominatorEntry {
+func buildDominators(report *types.FullAnalysisReport) []DominatorEntry {
 	out := []DominatorEntry{}
 	if report.MemoryByClass == nil {
 		return out
 	}
-	for i, e := range report.MemoryByClass.Entries {
-		if i >= maxDominators {
-			break
-		}
-		name := normalizeClassName(e.ClassName)
-		out = append(out, DominatorEntry{
-			ClassName:     name,
-			RetainedBytes: classRetained(retainedByClass, name, e.ShallowBytes),
+	for _, e := range report.MemoryByClass.Entries {
+		row := DominatorEntry{
+			ClassName:     normalizeClassName(e.ClassName),
+			RetainedBytes: e.RetainedBytes,
 			ShallowBytes:  e.ShallowBytes,
 			Instances:     int64(e.InstanceCount),
-			PercentOfHeap: e.Percent,
-		})
+		}
+		if total := report.MemoryByClass.TotalHeap; total > 0 {
+			row.PercentOfHeap = float64(e.RetainedBytes) / float64(total) * 100
+		}
+		out = append(out, row)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].RetainedBytes > out[j].RetainedBytes })
+	if len(out) > maxDominators {
+		out = out[:maxDominators]
 	}
 	return out
-}
-
-// classRetained returns the true class-retained size for name, falling back to
-// fallback (shallow) when no dominator-based figure is available.
-func classRetained(retainedByClass map[string]int64, name string, fallback int64) int64 {
-	if retainedByClass != nil {
-		if r, ok := retainedByClass[name]; ok {
-			return r
-		}
-	}
-	return fallback
 }
 
 func buildClassBreakdown(report *types.FullAnalysisReport) []ClassBreakdownEntry {
@@ -182,63 +172,90 @@ func buildClassBreakdown(report *types.FullAnalysisReport) []ClassBreakdownEntry
 	return out
 }
 
-// buildLeakSuspects heuristically flags classes that retain an outsized share of
-// the heap. This is not true dominator-based leak detection (no retention graph
-// yet) — it surfaces the per-class memory concentration the analyzer already
-// computes, which is exactly what the Leak Suspects view describes.
-func buildLeakSuspects(report *types.FullAnalysisReport) []LeakSuspect {
-	out := []LeakSuspect{}
-	if report.MemoryByClass == nil {
-		return out
-	}
-	for i, e := range report.MemoryByClass.Entries {
-		if len(out) >= maxLeakSuspects || e.Percent < leakPercentFloor {
-			break // entries are sorted by size desc, so everything after is smaller
+// buildLeakSuspects renders the dominator-tree findings as list entries.
+func buildLeakSuspects(suspects []types.LeakSuspect) []LeakSuspect {
+	out := make([]LeakSuspect, 0, len(suspects))
+	for i, s := range suspects {
+		short := shortClassName(s.ClassName)
+		var who string
+		switch {
+		case s.IsLoader:
+			who = "A leaked class loader, " + short + ","
+		case s.IsClass:
+			who = "Static fields of " + short
+		case s.Count > 1:
+			who = fmt.Sprintf("%d instances of %s", s.Count, short)
+		default:
+			who = "One instance of " + short
 		}
-		class := normalizeClassName(e.ClassName)
-		short := shortClassName(class)
+		verb := "retains"
+		if s.IsClass || s.Count > 1 {
+			verb = "retain"
+		}
 		out = append(out, LeakSuspect{
 			ID:            fmt.Sprintf("leak_%d", i),
-			Title:         fmt.Sprintf("%s retains %.1f%% of the heap", short, e.Percent),
-			ClassName:     class,
-			RetainedBytes: e.ShallowBytes,
-			PercentOfHeap: e.Percent,
-			Severity:      leakSeverity(e.Percent),
-			Description: fmt.Sprintf("%d instances of %s account for one of the largest shares of reachable memory.",
-				e.InstanceCount, short),
+			Title:         fmt.Sprintf("%s %s %.1f%% of the live heap", who, verb, s.Percent),
+			ClassName:     s.ClassName,
+			RetainedBytes: s.RetainedBytes,
+			PercentOfHeap: s.Percent,
+			Severity:      leakSeverity(s.Percent),
+			Description:   describeSuspect(s),
 		})
 	}
 	return out
 }
 
+func describeSuspect(s types.LeakSuspect) string {
+	acc := shortClassName(s.AccumulationClass)
+	switch {
+	case s.IsLoader:
+		return "It belongs to an application that was probably stopped or redeployed, yet something still refers to it. All classes and static data of that application stay in memory with it."
+	case s.Count > 1:
+		return "No single instance stands out; together they keep this memory alive. Check whether this many should exist."
+	case s.AccumulationID == s.ObjectID:
+		return "Nothing else keeps this memory alive: it would be freed if this object became unreachable."
+	default:
+		return fmt.Sprintf("Nothing else keeps this memory alive. It accumulates in one %s, which directly holds %d objects.",
+			acc, s.AccumulationChildren)
+	}
+}
+
 // buildLeakDetails expands each suspect into the card the Leak Suspects tab
-// renders. The retention chain and identity come from the reverse-reference
-// graph: we explain retention through the class's largest instance.
-func buildLeakDetails(suspects []LeakSuspect, graph *analysis.ReferenceGraph) []LeakSuspectDetail {
+// renders, with the reference chain from a GC root to the accumulation point.
+func buildLeakDetails(suspects []types.LeakSuspect, graph *analysis.ReferenceGraph) []LeakSuspectDetail {
+	rows := buildLeakSuspects(suspects)
 	out := make([]LeakSuspectDetail, 0, len(suspects))
-	for _, s := range suspects {
-		short := shortClassName(s.ClassName)
-
-		identity := ""
-		chain := []GcRootStep{}
-		if graph != nil {
-			if objID, ok := graph.RepresentativeInstance(s.ClassName); ok {
-				identity = fmt.Sprintf("0x%x", objID)
-				chain = toGcRootSteps(graph.RetentionChain(objID, maxChainDepth, maxChainNodes))
-			}
+	for i, s := range suspects {
+		detail := LeakSuspectDetail{
+			LeakSuspect:       rows[i],
+			Problem:           rows[i].Description,
+			AccumulationPoint: s.AccumulationClass,
+			IdentityHash:      hexID(s.AccumulationID),
+			Recommendation:    recommendFor(s),
 		}
-
-		out = append(out, LeakSuspectDetail{
-			LeakSuspect:       s,
-			Problem:           s.Description,
-			AccumulationPoint: s.ClassName,
-			IdentityHash:      identity,
-			RootChain:         chain,
-			Recommendation: fmt.Sprintf("Review what holds %s alive — unbounded caches, listener lists, or ThreadLocals are common causes. "+
-				"The chain follows instance-field references; collection/array element edges are not traversed yet.", short),
-		})
+		if s.IsLoader { // the question is why the loader itself is alive
+			detail.IdentityHash = hexID(s.ObjectID)
+			detail.AccumulationPoint = s.ClassName
+			detail.RootChain = toGcRootSteps(s.Path)
+		} else {
+			detail.RootChain = toGcRootSteps(graph.RetentionChain(s.AccumulationID, maxChainDepth, maxChainNodes))
+		}
+		out = append(out, detail)
 	}
 	return out
+}
+
+func recommendFor(s types.LeakSuspect) string {
+	switch {
+	case s.IsLoader:
+		return "The first step of the chain outside the application is what to fix. Common causes: a ThreadLocal not removed from a pooled thread, a thread the application started and didn't stop, or a JDBC driver, logger or shutdown hook it registered and didn't deregister."
+	case s.IsClass:
+		return "Static fields live as long as their class. If this is a cache, bound its size or expire entries; if it is a registry, make sure entries are removed."
+	case s.Count > 1:
+		return "Compare the instance count with what you expect (sessions, requests, listeners). The chain shows what holds the largest one."
+	default:
+		return "Follow the chain to the owner in your code and check that entries are removed when no longer needed. Unbounded caches, listener lists and ThreadLocals are common causes."
+	}
 }
 
 // toGcRootSteps maps an analysis retention chain (root -> leaf) to the GcRootStep
@@ -247,22 +264,14 @@ func buildLeakDetails(suspects []LeakSuspect, graph *analysis.ReferenceGraph) []
 func toGcRootSteps(steps []analysis.ChainStep) []GcRootStep {
 	out := make([]GcRootStep, 0, len(steps))
 	for i, st := range steps {
-		step := GcRootStep{ClassName: st.ClassName}
+		step := GcRootStep{ClassName: st.ClassName, IdentityHash: hexID(st.ObjectID)}
 
-		// The edge into this node is the previous node's holding field. Array
-		// indices look like "[12]"; instance fields are shown with a dot.
+		// The edge into this node is the previous node's holding field.
 		var incoming string
 		if i > 0 {
 			incoming = steps[i-1].Field
 		}
-		isArrayElem := strings.HasPrefix(incoming, "[")
-		if incoming != "" {
-			if isArrayElem {
-				step.Detail = incoming
-			} else {
-				step.Detail = "." + incoming
-			}
-		}
+		step.Detail = edgeLabel(incoming)
 
 		switch {
 		case i == 0 && st.IsRoot:
@@ -271,7 +280,19 @@ func toGcRootSteps(steps []analysis.ChainStep) []GcRootStep {
 			if st.RootType != "" {
 				step.Label = "GC root: " + st.RootType
 			}
-		case isArrayElem:
+		case strings.HasPrefix(incoming, "<local"):
+			step.Kind = "thread-local"
+			step.Label = "Local variable"
+		case incoming == heap.LabelClass:
+			step.Kind = "object"
+			step.Label = "Its class"
+		case incoming == heap.LabelLoader:
+			step.Kind = "object"
+			step.Label = "Its class loader"
+		case i > 0 && steps[i-1].IsClass && !strings.HasPrefix(incoming, "<"):
+			step.Kind = "static"
+			step.Label = "Static field"
+		case strings.HasPrefix(incoming, "["):
 			step.Kind = "array-element"
 			step.Label = "Array element"
 		default:
@@ -303,8 +324,8 @@ func leakSeverity(percent float64) string {
 }
 
 func buildWastedCategories(report *types.FullAnalysisReport) []WastedCategory {
-	var dupStrBytes, collBytes, boxedBytes, dupArrBytes int64
-	var dupStrCount, collCount, boxedCount, dupArrCount int
+	var dupStrBytes, collBytes, boxedBytes, dupArrBytes, sparseBytes int64
+	var dupStrCount, collCount, boxedCount, dupArrCount, sparseCount int
 
 	if r := report.DuplicateStrings; r != nil {
 		dupStrBytes, dupStrCount = r.TotalWastedBytes, r.DuplicateGroups
@@ -318,6 +339,9 @@ func buildWastedCategories(report *types.FullAnalysisReport) []WastedCategory {
 	if r := report.DuplicateObjects; r != nil {
 		dupArrBytes, dupArrCount = r.TotalWastedBytes, r.TotalDuplicateGroups
 	}
+	if r := report.ArrayWaste; r != nil {
+		sparseBytes, sparseCount = r.SparseBytes, int(r.SparseCount)
+	}
 
 	return []WastedCategory{
 		{
@@ -330,14 +354,21 @@ func buildWastedCategories(report *types.FullAnalysisReport) []WastedCategory {
 		{
 			Kind:        "duplicate-arrays",
 			Title:       "Duplicate arrays",
-			Description: "Equal-content arrays held by multiple owners.",
+			Description: "Primitive arrays with identical content, not counting those behind strings.",
 			WastedBytes: dupArrBytes,
 			Count:       dupArrCount,
 		},
 		{
+			Kind:        "sparse-arrays",
+			Title:       "Empty and sparse arrays",
+			Description: "Primitive arrays of 1 KB or more that consist almost entirely of zeros.",
+			WastedBytes: sparseBytes,
+			Count:       sparseCount,
+		},
+		{
 			Kind:        "inefficient-collections",
 			Title:       "Inefficient collections",
-			Description: "Empty or sparsely-filled HashMaps, ArrayLists, and HashSets.",
+			Description: "Empty collections, and ones whose backing array is at least twice the size needed.",
 			WastedBytes: collBytes,
 			Count:       collCount,
 		},
@@ -355,9 +386,10 @@ func buildWastedDetail(report *types.FullAnalysisReport) *WastedDetail {
 	detail := &WastedDetail{
 		DuplicateStrings:       []DuplicateStringEntry{},
 		DuplicateArrays:        []DuplicateArrayEntry{},
+		SparseArrays:           []SparseArrayEntry{},
 		InefficientCollections: []InefficientCollectionEntry{},
 		BoxedNumbers:           []BoxedNumberEntry{},
-		ObjectHeaderOverhead:   []ObjectHeaderOverheadEntry{}, // not computed in Phase 1
+		ObjectHeaderOverhead:   []ObjectHeaderOverheadEntry{},
 	}
 
 	if r := report.DuplicateStrings; r != nil {
@@ -373,8 +405,20 @@ func buildWastedDetail(report *types.FullAnalysisReport) *WastedDetail {
 		}
 	}
 
+	if r := report.ArrayWaste; r != nil {
+		for _, t := range r.SparseByType {
+			detail.SparseArrays = append(detail.SparseArrays, SparseArrayEntry{
+				Type:         normalizeClassName(t.ClassName),
+				Count:        t.Count,
+				LargestID:    hexID(t.LargestID),
+				LargestBytes: t.LargestBytes,
+				WastedBytes:  t.Bytes,
+			})
+		}
+	}
+
 	if r := report.CollectionWaste; r != nil {
-		detail.InefficientCollections = aggregateCollections(r.Collections)
+		detail.InefficientCollections = collectionRows(r.ByClass)
 	}
 
 	if r := report.BoxedNumbers; r != nil {
@@ -388,8 +432,6 @@ func buildWastedDetail(report *types.FullAnalysisReport) *WastedDetail {
 		}
 	}
 
-	// DuplicateArrays would come from report.DuplicateObjects, which RunFullAnalysis
-	// does not populate yet, so this stays empty in Phase 1.
 	if r := report.DuplicateObjects; r != nil {
 		for i, g := range r.Groups {
 			if i >= maxDetailRows {
@@ -400,11 +442,22 @@ func buildWastedDetail(report *types.FullAnalysisReport) *WastedDetail {
 				continue
 			}
 			detail.DuplicateArrays = append(detail.DuplicateArrays, DuplicateArrayEntry{
-				Preview:     name,
+				Preview:     fmt.Sprintf("%s[%d]", strings.TrimSuffix(name, "[]"), g.Length),
 				Type:        name,
-				Length:      0,
+				Length:      g.Length,
 				Count:       g.Count,
 				WastedBytes: g.WastedBytes,
+			})
+		}
+	}
+
+	if r := report.ObjectHeaders; r != nil {
+		for _, e := range r.Entries {
+			detail.ObjectHeaderOverhead = append(detail.ObjectHeaderOverhead, ObjectHeaderOverheadEntry{
+				ClassName:   normalizeClassName(e.ClassName),
+				Instances:   e.ObjectCount,
+				HeaderBytes: e.OverheadBytes / e.ObjectCount,
+				WastedBytes: e.OverheadBytes,
 			})
 		}
 	}
@@ -412,46 +465,26 @@ func buildWastedDetail(report *types.FullAnalysisReport) *WastedDetail {
 	return detail
 }
 
-// aggregateCollections rolls the per-instance collection waste list up into one
-// row per (class, waste-type), matching the detail table the frontend renders.
-func aggregateCollections(collections []types.CollectionWaste) []InefficientCollectionEntry {
-	type key struct{ class, pattern string }
-	agg := make(map[key]*InefficientCollectionEntry)
-	order := []key{}
-	for _, c := range collections {
-		k := key{normalizeClassName(c.ClassName), c.WasteType}
-		e, ok := agg[k]
-		if !ok {
-			e = &InefficientCollectionEntry{ClassName: k.class, Pattern: k.pattern}
-			agg[k] = e
-			order = append(order, k)
-		}
-		e.Count++
-		e.WastedBytes += c.WastedBytes
+// collectionRows maps the per-class collection waste to detail-table rows.
+func collectionRows(classes []types.CollectionClassWaste) []InefficientCollectionEntry {
+	out := make([]InefficientCollectionEntry, 0, len(classes))
+	for _, c := range classes {
+		out = append(out, InefficientCollectionEntry{
+			ClassName:   normalizeClassName(c.ClassName),
+			Pattern:     c.WasteType,
+			Count:       c.Count,
+			WastedBytes: c.WastedBytes,
+		})
 	}
-	out := make([]InefficientCollectionEntry, 0, len(order))
-	for _, k := range order {
-		out = append(out, *agg[k])
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].WastedBytes > out[j].WastedBytes })
 	return out
 }
 
+// totalWasted is the same total that the CLI shows.
 func totalWasted(report *types.FullAnalysisReport) int64 {
-	var total int64
-	if r := report.DuplicateStrings; r != nil {
-		total += r.TotalWastedBytes
+	if report.TopIssues == nil {
+		return 0
 	}
-	if r := report.CollectionWaste; r != nil {
-		total += r.TotalWastedBytes
-	}
-	if r := report.BoxedNumbers; r != nil {
-		total += r.WastedBytes
-	}
-	if r := report.DuplicateObjects; r != nil {
-		total += r.TotalWastedBytes
-	}
-	return total
+	return report.TopIssues.ReclaimableBytes
 }
 
 func jvmVersion(props map[string]string) string {

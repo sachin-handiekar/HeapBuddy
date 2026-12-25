@@ -1,6 +1,8 @@
 package api
 
 import (
+	"runtime"
+
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
 )
 
@@ -12,6 +14,7 @@ const maxDomNodes = 200
 // BuildDominatorRoots returns the top-level dominator-tree nodes (objects the
 // virtual root dominates), ordered by retained size.
 func BuildDominatorRoots(dt *analysis.DominatorTree) []DomNode {
+	defer runtime.KeepAlive(dt) // see analysis.ReferenceGraph
 	if dt == nil {
 		return []DomNode{}
 	}
@@ -22,6 +25,7 @@ func BuildDominatorRoots(dt *analysis.DominatorTree) []DomNode {
 // identified by parentID (a 0x… hex id), for lazy expansion. ok is false only
 // for an unparseable id; a valid id with no children yields an empty list.
 func BuildDominatorChildren(dt *analysis.DominatorTree, parentID string) ([]DomNode, bool) {
+	defer runtime.KeepAlive(dt) // see analysis.ReferenceGraph
 	if dt == nil {
 		return nil, false
 	}

@@ -166,8 +166,8 @@ func TestPrimitiveArraysAttributedToClass(t *testing.T) {
 	for _, ci := range stats.Classes {
 		if ci.ClassName == "byte[]" {
 			found = true
-			if ci.ArrayBytes != 4 {
-				t.Errorf("byte[] ArrayBytes = %d, want 4", ci.ArrayBytes)
+			if ci.ArrayBytes != 24 { // 16-byte header + 4, aligned to 8
+				t.Errorf("byte[] ArrayBytes = %d, want 24", ci.ArrayBytes)
 			}
 			if ci.InstanceCount != 1 {
 				t.Errorf("byte[] InstanceCount = %d, want 1", ci.InstanceCount)
@@ -203,10 +203,10 @@ func TestSparseArrayDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if stats.SparseArrayCount != 1 {
-		t.Errorf("SparseArrayCount = %d, want 1", stats.SparseArrayCount)
+	if stats.Heap.SparseArrayCount != 1 {
+		t.Errorf("SparseArrayCount = %d, want 1", stats.Heap.SparseArrayCount)
 	}
-	if stats.SparseArrayBytes != n {
-		t.Errorf("SparseArrayBytes = %d, want %d", stats.SparseArrayBytes, n)
+	if stats.Heap.SparseArrayBytes != n {
+		t.Errorf("SparseArrayBytes = %d, want %d", stats.Heap.SparseArrayBytes, n)
 	}
 }

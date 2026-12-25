@@ -3,6 +3,7 @@ package analysis
 import (
 	"testing"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -12,7 +13,7 @@ import (
 //
 // plus a stray String nothing points at, so we can exercise representative
 // selection and chain reconstruction without a real dump.
-func buildTestHeap() *HeapData {
+func buildTestHeap() *hproftest.Heap {
 	const (
 		rootID = 1
 		mapID  = 2
@@ -24,8 +25,8 @@ func buildTestHeap() *HeapData {
 		entryClass  = 12
 		strClass    = 13
 	)
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			rootID: {ObjectId: rootID, ClassId: holderClass, Size: 32, References: []types.Reference{
 				{SourceId: rootID, TargetId: mapID, RefType: "map"},
 			}},
@@ -52,7 +53,7 @@ func buildTestHeap() *HeapData {
 // maps and confirming every query — including the dominator tree — still works.
 func TestReferenceGraphIndependentOfHeapMaps(t *testing.T) {
 	h := buildTestHeap()
-	g := NewReferenceGraph(h)
+	g := NewReferenceGraph(h.Build())
 	dt := NewDominatorTree(g, 168) // 32+48+24+64
 
 	// Drop the source maps the way the request path does once the graph is built.
@@ -86,7 +87,7 @@ func TestReferenceGraphIndependentOfHeapMaps(t *testing.T) {
 }
 
 func TestReferenceGraphIncoming(t *testing.T) {
-	g := NewReferenceGraph(buildTestHeap())
+	g := NewReferenceGraph(buildTestHeap().Build())
 
 	if got := g.Incoming(3); len(got) != 1 || got[0].SourceId != 2 || got[0].RefType != "table" {
 		t.Fatalf("Incoming(leaf) = %+v, want one edge from map via .table", got)
@@ -100,7 +101,7 @@ func TestReferenceGraphIncoming(t *testing.T) {
 }
 
 func TestRepresentativeInstance(t *testing.T) {
-	g := NewReferenceGraph(buildTestHeap())
+	g := NewReferenceGraph(buildTestHeap().Build())
 
 	// Accept both dotted and slashed names.
 	if id, ok := g.RepresentativeInstance("java.lang.String"); !ok || id != 4 {
@@ -112,7 +113,7 @@ func TestRepresentativeInstance(t *testing.T) {
 }
 
 func TestRetentionChainRootToLeaf(t *testing.T) {
-	g := NewReferenceGraph(buildTestHeap())
+	g := NewReferenceGraph(buildTestHeap().Build())
 
 	chain := g.RetentionChain(3, defaultMaxChainDepth, defaultMaxChainNodes)
 	if len(chain) != 3 {
@@ -152,14 +153,14 @@ func TestRetentionChainThroughArray(t *testing.T) {
 		arrClass   = 11
 		entryClass = 12
 	)
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			mapID: {ObjectId: mapID, ClassId: mapClass, Size: 48, References: []types.Reference{
 				{SourceId: mapID, TargetId: arrID, RefType: "table"},
 			}},
 			entryID: {ObjectId: entryID, ClassId: entryClass, Size: 24},
 		},
-		ArrayObjects: map[uint64]*Object{
+		ArrayObjects: map[uint64]*hproftest.HeapObject{
 			arrID: {ObjectId: arrID, ClassId: arrClass, Size: 80, References: []types.Reference{
 				{SourceId: arrID, TargetId: entryID, RefType: "[5]"},
 			}},
@@ -170,7 +171,7 @@ func TestRetentionChainThroughArray(t *testing.T) {
 			entryClass: {ClassId: entryClass, ClassName: "java/util/HashMap$Node"},
 		},
 	}
-	g := NewReferenceGraph(h)
+	g := NewReferenceGraph(h.Build())
 
 	chain := g.RetentionChain(entryID, defaultMaxChainDepth, defaultMaxChainNodes)
 	if len(chain) != 3 {
@@ -202,8 +203,8 @@ func TestRetentionChainAnchorsAtGCRoot(t *testing.T) {
 		localClass  = 11
 		holderClass = 12
 	)
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			threadID: {ObjectId: threadID, ClassId: threadClass, Size: 40, References: []types.Reference{
 				{SourceId: threadID, TargetId: localID, RefType: "target"},
 			}},
@@ -220,7 +221,7 @@ func TestRetentionChainAnchorsAtGCRoot(t *testing.T) {
 			holderClass: {ClassId: holderClass, ClassName: "com/app/Holder"},
 		},
 	}
-	g := NewReferenceGraph(h)
+	g := NewReferenceGraph(h.Build())
 
 	if !g.IsRoot(threadID) || g.RootType(threadID) != "thread" {
 		t.Fatalf("IsRoot/RootType(thread) = %v/%q, want true/thread", g.IsRoot(threadID), g.RootType(threadID))
@@ -250,11 +251,11 @@ func TestRetentionChainThroughStaticField(t *testing.T) {
 
 		leakClass = 11
 	)
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			leak: {ObjectId: leak, ClassId: leakClass, Size: 64},
 		},
-		StaticHolders: map[uint64]*Object{
+		StaticHolders: map[uint64]*hproftest.HeapObject{
 			cls: {ObjectId: cls, ClassId: cls, Size: 0, References: []types.Reference{
 				{SourceId: cls, TargetId: leak, RefType: "CACHE"},
 			}},
@@ -264,7 +265,7 @@ func TestRetentionChainThroughStaticField(t *testing.T) {
 			leakClass: {ClassId: leakClass, ClassName: "com/app/Entry"},
 		},
 	}
-	g := NewReferenceGraph(h)
+	g := NewReferenceGraph(h.Build())
 
 	// The leak's only holder is the class via its static field.
 	in := g.Incoming(leak)
@@ -281,7 +282,7 @@ func TestRetentionChainThroughStaticField(t *testing.T) {
 }
 
 func TestRetentionChainUnknownObject(t *testing.T) {
-	g := NewReferenceGraph(buildTestHeap())
+	g := NewReferenceGraph(buildTestHeap().Build())
 	if chain := g.RetentionChain(999, defaultMaxChainDepth, defaultMaxChainNodes); chain != nil {
 		t.Errorf("RetentionChain(unknown) = %+v, want nil", chain)
 	}

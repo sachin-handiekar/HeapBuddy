@@ -38,16 +38,18 @@ or building from source? See [Getting started](#getting-started).
 
 ## What you get
 
-The web report has seven sections, all backed by real analysis of your dump:
+The web report has nine sections, all backed by real analysis of your dump:
 
 | Section | What it shows |
 |---|---|
 | **Overview** | Heap size, live objects, classes, GC roots, wasted memory, leak-suspect count, top consumers, and a class breakdown |
-| **Leak Suspects** | Classes retaining an outsized share of the heap, each with a GC-root reference chain and an accumulation point |
+| **Leak Suspects** | Objects (or groups of same-class objects) that exclusively keep a large share of the heap alive, each with its accumulation point and a GC-root reference chain |
 | **Dominator Tree** | Objects ranked by **true retained size** (what would be freed if collected), lazily expandable, with per-node share of heap |
 | **Class Histogram** | Per-class instance counts, shallow size, and class-aggregated retained size |
 | **Object Inspector** | Drill into a class/instance: its object fields plus incoming ("who keeps this alive") and outgoing references, navigable |
-| **Duplicates & Wasted** | Duplicate strings, inefficient collections, boxed primitives, duplicate arrays |
+| **Duplicates & Wasted** | Duplicate strings, empty and oversized collections (measured from element counts), boxed primitives, duplicate arrays, large arrays that are mostly empty |
+| **Threads** | Every live thread with its stack at the time of the dump, the objects each frame refers to, and the memory only that thread keeps alive |
+| **Class Loaders** | Classes, instances and retained size per class loader, and loaders of redeployed applications that are still in memory, with what holds them |
 | **OQL Console** | Query the heap with a SQL-like language (see [OQL](#oql)) |
 
 The **Dominator Tree** and **OQL Console** are **opt-in** — enable them with
@@ -156,7 +158,7 @@ demo mode).
 heapbuddy analyze heap.hprof
 ```
 
-Produces a console summary.
+Produces a console summary. Gzipped dumps (`.hprof.gz`) are read directly.
 
 ```bash
 heapbuddy analyze --json heap.hprof | jq .    # machine-readable JSON on stdout
@@ -170,10 +172,11 @@ failure makes it CI-safe.
 | `--json` | `false` | Emit analysis as JSON on stdout |
 | `--max-classes` | `10` | Classes shown in the histogram |
 | `--max-duplicates` | `10` | Duplicate string groups shown |
-| `--analyze-threads` | `false` | Analyze thread memory usage |
-| `--show-threads` | `false` | Show detailed thread information |
-| `--find-leaks` | `false` | Retention chains for large objects (uses the reference graph) |
-| `--max-chain` | `10` | Max reference-chain length |
+| `--analyze-threads` | `false` | List threads by retained size, with their stacks and local variables |
+| `--analyze-classloaders` | `false` | List class loaders by retained size, and what keeps leaked ones loaded |
+| `--analyze-collections` | `false` | List the collections wasting the most memory |
+| `--max-chain` | `25` | Max reference-chain length shown for leak suspects |
+| `--temp-dir` | OS temp dir | Where the working files of large dumps go (env `HEAPBUDDY_TEMP_DIR`); see [Large dumps](#large-dumps) |
 | `--debug` | `false` | Verbose parser/diagnostic logging |
 
 ### Run the web server
@@ -191,7 +194,7 @@ secrets — only do so inside a trusted network.
 |------|-----|---------|-------------|
 | `--addr` | `HEAPBUDDY_ADDR` | `127.0.0.1:8080` | Address to listen on (`host:port`) |
 | `--max-upload` | `HEAPBUDDY_MAX_UPLOAD` | `8589934592` | Max upload size in bytes (8 GiB) |
-| `--temp-dir` | `HEAPBUDDY_TEMP_DIR` | OS temp dir | Where dumps are spooled (use a tmpfs/encrypted volume for sensitive dumps) |
+| `--temp-dir` | `HEAPBUDDY_TEMP_DIR` | OS temp dir | Where uploads and working files go. Use an encrypted disk for sensitive dumps; a tmpfs works too, but then large dumps need RAM for all of it (see [Large dumps](#large-dumps)) |
 | `--allow-local-sources` | `HEAPBUDDY_ALLOW_LOCAL_SOURCES` | `false` | Allow the `path`/`url` analyze inputs (server-side file read / SSRF) |
 | `--max-concurrent` | `HEAPBUDDY_MAX_CONCURRENT` | `2` | Max dumps analyzed at once (excess gets 429) |
 | `--mem-limit` | `HEAPBUDDY_MEM_LIMIT` | `0` (unset) | Soft memory limit in bytes; the Go runtime GCs harder as usage nears it. Also honors `GOMEMLIMIT` |
@@ -205,11 +208,9 @@ any left by a crashed run are swept on the next start.
 
 #### Advanced analysis (Dominator Tree & OQL)
 
-By default HeapBuddy does a **fast, JXRay-style pass**: summary, class histogram,
-"where memory goes", and the waste/top-issues report — all from per-class
-aggregates, holding almost nothing in memory once the report is built. The
-**Dominator Tree** and **OQL** views are **off by default** because they build the
-full dominator tree over the heap (the heaviest computation) on demand.
+A finished report holds almost nothing in memory. The **Dominator Tree** and
+**OQL** views are **off by default** because opening them computes the dominator
+tree again and keeps it for as long as the report is open.
 
 Enable them when you want true retained-size navigation and queries:
 
@@ -221,7 +222,7 @@ HEAPBUDDY_ENABLE_ADVANCED_ANALYSIS=1 heapbuddy serve
 
 When disabled, the report's `features` flags mark those views unavailable (the UI
 hides the tabs) and their endpoints return `404`. The Object Inspector and leak
-views stay available either way — they don't need the dominator tree.
+views stay available either way.
 
 ### Docker
 
@@ -286,6 +287,8 @@ server-side files / fetch arbitrary URLs); enable them with `--allow-local-sourc
 | `GET /api/reports/{id}/inspect?class=&hash=` | Object inspector view |
 | `GET /api/reports/{id}/inspect/{parentId}/{direction}` | Lazy incoming/outgoing references |
 | `GET /api/reports/{id}/wasted` | Detailed wasted-memory breakdown |
+| `GET /api/reports/{id}/threads` | Threads with stacks and local variables |
+| `GET /api/reports/{id}/classloaders` | Class loaders, leaked ones first |
 | `POST /api/report/{id}/oql` | Run an OQL query (`{"query": "..."}`) — needs `--enable-advanced-analysis` |
 
 The report's `features` object tells the UI which sections the backend can serve,
@@ -344,6 +347,9 @@ arbitrary Java fields — referencing an unsupported field (e.g. a collection's
 - **Reference graph** (`internal/analysis/refgraph.go`) builds the reverse
   ("who points at me?") index over instance fields, array elements, and static
   fields, and anchors retention chains at real GC roots.
+- **Threads and class loaders:** local variables count as held by their thread.
+  Every object holds its class, and a class and its loader hold each other, so one
+  leftover object of a redeployed application is shown to retain all of it.
 - **Dominator tree** (`internal/analysis/dominators.go`) computes immediate
   dominators (iterative Lengauer–Tarjan) and exact retained sizes; class-retained
   sizes are derived from it.
@@ -377,6 +383,8 @@ HeapBuddy/
 │   ├── cmd/                          # Cobra commands: root, analyze, serve
 │   ├── internal/
 │   │   ├── parser/                   # HPROF binary parser (+ hardening)
+│   │   ├── heap/                     # compact tables a dump is parsed into
+│   │   ├── offheap/                  # arrays in memory-mapped temp files
 │   │   ├── analysis/
 │   │   │   ├── analyzer.go           # string/collection/thread analysis
 │   │   │   ├── full_analysis.go      # combined report + recommendations
@@ -417,8 +425,54 @@ cd frontend && npx tsc --noEmit
 
 ---
 
+## Accuracy
+
+HPROF files don't record object sizes, so HeapBuddy works out the JVM's object
+layout (header size, compressed or full-width references, object alignment) and
+derives them. On
+HotSpot dumps the layout is verified against the dump itself: object ids are heap
+addresses, so a wrong layout would make neighbouring objects overlap. The CLI
+says whether the layout was verified or assumed. A truncated or damaged dump
+still produces a report, marked as possibly incomplete.
+
+An object's retained size is what would be freed if the object went away. Only
+objects that GC roots reach through strong references count as owners: neither
+uncollected garbage nor a soft or weak reference keeps anything alive.
+
+A dump may contain garbage that has not been collected yet. The summary shows how
+much, and what leak suspects, threads and class loaders retain is given as a share
+of the live heap. Class totals and waste cover the whole heap. For a truncated or
+damaged dump no garbage is reported, since the GC roots may be what is missing.
+
+## Large dumps
+
+HeapBuddy does not need RAM in proportion to the dump. Its tables are kept in
+memory-mapped temporary files once they are large, so the operating system can
+page them out. A synthetic 10 GB dump with 160 million objects took 6 minutes and
+130 MB of private memory on a 16 GB laptop; the rest of the RAM served as disk
+cache, which is what determines the speed.
+
+- **Disk:** allow about 2.5 times the size of the (uncompressed) dump in the temp
+  directory, on a fast local disk. If it fills up, the analysis stops with an
+  error.
+- **Temp directory:** set it with `--temp-dir` or `HEAPBUDDY_TEMP_DIR`. The files
+  hold heap contents; they are readable only by their owner and, except on
+  Windows, are unlinked as soon as they are in use.
+- **Containers:** mount a real volume for the temp directory. A tmpfs counts
+  toward the container's memory limit.
+- **Uploads:** `--max-upload` defaults to 8 GiB. The CLI has no limit.
+
 ## Known limitations
 
+- The memory of `java.lang.Class` objects themselves, and of class metadata
+  (Metaspace), is not counted.
+- HPROF doesn't record the names of local variables, so a frame lists objects
+  only. Threads without a Java stack, and virtual threads that the dump doesn't
+  record as threads, have no frames.
+- A class loader is reported as leaked if Tomcat has marked its application as
+  stopped, and as possibly leaked if another loader of the same type defined at
+  least half of its classes. In the second case the dump doesn't say which copy is
+  current, and an application that is deployed twice on purpose looks the same.
 - OQL queries derived properties, not arbitrary Java fields; exact-class `FROM`
   only (no `INSTANCEOF`/subclasses), no `ORDER BY`.
 - Retention chains follow instance-field, array-element, and static-field
@@ -427,10 +481,9 @@ cd frontend && npx tsc --noEmit
   so a shared `/report/{id}` link is valid only while that server is running. The
   analyzed dump file is retained on disk for the report's lifetime so the
   interactive views can be built on demand, and removed when the report is evicted.
-- The headline report holds almost nothing once built, but parsing a dump still
-  materializes the object graph transiently, so **peak** memory during analysis
-  scales with the dump. Opening the Dominator Tree / Object Inspector / OQL on a
-  large dump re-parses it to build the graph on demand (cached afterward).
+- A dump may have at most 2 billion objects. The lists of duplicate strings,
+  duplicate arrays and wasteful collections name the 10,000 worst entries each;
+  counts and totals always cover the whole heap.
 
 ---
 
