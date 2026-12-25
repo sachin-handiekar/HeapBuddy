@@ -108,7 +108,7 @@ them is opened.
 
 ### Prerequisites
 
-- **Go 1.22+** (backend)
+- **Go 1.22+** (backend); on macOS 26, a current version
 - **Node 18+** with npm (or **bun**) — only needed to build/run the frontend
 
 ### Option A — single binary (UI + API on one port)
