@@ -9,8 +9,8 @@ import (
 
 // DominatorTree is the dominator tree of the heap object graph, rooted at a
 // virtual super-root (index 0) that points to every GC root and every object
-// with no incoming reference (a de-facto root — this captures objects whose only
-// real holders aren't modeled, e.g. static fields). It yields each object's
+// with no incoming reference (a de-facto root: garbage not yet collected, or
+// something held only by soft or weak references). It yields each object's
 // retained size: the total shallow size of everything it dominates, i.e. what
 // would be freed if that object were collected.
 //
@@ -68,7 +68,8 @@ func (dt *DominatorTree) build() {
 	//    edges don't retain and are skipped, which keeps a cache's Reference
 	//    objects from appearing to dominate every cached value.
 	isRoot := offheap.Alloc[bool](tmp, int(n))
-	for _, i := range g.rootNodes() {
+	gcRoots := g.rootNodes()
+	for _, i := range gcRoots {
 		isRoot[i+1] = true
 	}
 	offheap.Parallel(int(gn), 1<<14, func(from, to int) {
@@ -120,6 +121,16 @@ func (dt *DominatorTree) build() {
 			v = w
 		}
 	}
+	// What the GC roots reach comes first. A reference to it from anything else
+	// (garbage, or an object only softly held) keeps nothing alive, so it must not
+	// cost the real owner its credit; step 4 ignores such references.
+	for _, i := range gcRoots {
+		visit(i + 1)
+	}
+	live := offheap.Alloc[bool](tmp, int(n))
+	for i := int32(1); i < dfnum; i++ {
+		live[vertexAt[i]] = true
+	}
 	for r := int32(1); r < n; r++ {
 		if isRoot[r] {
 			visit(r)
@@ -153,6 +164,9 @@ func (dt *DominatorTree) build() {
 		pred := func(v int32) {
 			if semi[v] == -1 {
 				return // an unreachable predecessor
+			}
+			if live[w] && !live[v] {
+				return
 			}
 			u := eval(v, ancestor, label, semi, &path)
 			if semi[u] < semi[w] {

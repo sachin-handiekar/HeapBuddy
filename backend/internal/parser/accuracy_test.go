@@ -75,8 +75,14 @@ func TestSizesMatchObjectAddresses(t *testing.T) {
 }
 
 func TestLayoutDetection(t *testing.T) {
+	var layouts []types.HeapLayout
 	for _, layout := range probeLayouts {
-		t.Run(layout.Name, func(t *testing.T) {
+		for _, layout.Alignment = range []int64{8, 16, 32} {
+			layouts = append(layouts, layout)
+		}
+	}
+	for _, layout := range layouts {
+		t.Run(fmt.Sprintf("%s/%d", layout.Name, layout.Alignment), func(t *testing.T) {
 			b := hproftest.New(8, layout)
 			b.Class("java/lang/Object", "")
 			b.Class("app/Node", "java/lang/Object",
@@ -87,14 +93,16 @@ func TestLayoutDetection(t *testing.T) {
 			for i := 0; i < 300; i++ {
 				n := b.Instance("app/Node", 0, 0, 1)
 				b.Array("[Lapp/Node;", n, n, n)
-				b.Bytes(make([]byte, i%9))
+				b.Bytes(make([]byte, i%67))
 			}
 			stats, err := parseBytes(t, b.Build())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !stats.Layout.Verified || stats.Layout.Name != layout.Name {
-				t.Fatalf("detected %+v, want %s", stats.Layout, layout.Name)
+			want := layout
+			want.Verified = true
+			if stats.Layout != want {
+				t.Fatalf("detected %+v, want %+v", stats.Layout, want)
 			}
 		})
 	}

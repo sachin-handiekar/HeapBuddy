@@ -171,3 +171,35 @@ func TestReferenceKindClassification(t *testing.T) {
 		}
 	}
 }
+
+// Garbage and weakly held objects don't keep anything alive, so their references
+// to a live object must not cost its owner the credit for it.
+func TestOnlyLiveObjectsRetainLiveObjects(t *testing.T) {
+	const root, owner, data, garbage, weakRef, cached = 1, 2, 3, 4, 5, 6
+	ref := func(src, dst uint64, field string) types.Reference {
+		return types.Reference{SourceId: src, TargetId: dst, RefType: field}
+	}
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
+			root: {ObjectId: root, ClassId: 10, Size: 1, References: []types.Reference{
+				ref(root, owner, "owner"), ref(root, weakRef, "cache"),
+			}},
+			owner:   {ObjectId: owner, ClassId: 10, Size: 10, References: []types.Reference{ref(owner, data, "data")}},
+			data:    {ObjectId: data, ClassId: 10, Size: 1000},
+			garbage: {ObjectId: garbage, ClassId: 10, Size: 50, References: []types.Reference{ref(garbage, data, "data")}},
+			weakRef: {ObjectId: weakRef, ClassId: 11, Size: 20, References: []types.Reference{ref(weakRef, cached, "referent")}},
+			cached:  {ObjectId: cached, ClassId: 10, Size: 70, References: []types.Reference{ref(cached, data, "data")}},
+		},
+		GCRoots: map[uint64]string{root: "thread"},
+		Classes: map[uint64]types.ClassInfo{
+			10: {ClassName: "app/Node"},
+			11: {ClassName: "java/lang/ref/WeakReference"},
+		},
+	}
+	dt := NewDominatorTree(NewReferenceGraph(h.Build()), 1151)
+	for id, want := range map[uint64]int64{root: 1031, owner: 1010, data: 1000, garbage: 50, weakRef: 20, cached: 70} {
+		if got := dt.Retained(id); got != want {
+			t.Errorf("Retained(%d) = %d, want %d", id, got, want)
+		}
+	}
+}

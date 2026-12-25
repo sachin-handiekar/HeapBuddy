@@ -21,13 +21,15 @@ type layoutProbe struct {
 	tooBig  [len(probeLayouts)]int64
 	exact   [len(probeLayouts)]int64
 	lo, hi  uint64
+	idBits  uint64 // all ids ORed together: their common alignment
 	anyID   bool
 	stopped bool
 }
 
+// probeLayouts starts with HotSpot's default, which wins a tie.
 var probeLayouts = [...]types.HeapLayout{
-	types.LayoutCompactHeaders,
 	types.LayoutCompressedOops,
+	types.LayoutCompactHeaders,
 	types.LayoutWideOops,
 	types.LayoutWideAll,
 }
@@ -47,6 +49,7 @@ func (l *layoutProbe) observe(id uint64, primBytes, refs int64, isArray bool) {
 		l.hi = id
 	}
 	l.anyID = true
+	l.idBits |= id
 	if l.stopped {
 		return
 	}
@@ -56,7 +59,7 @@ func (l *layoutProbe) observe(id uint64, primBytes, refs int64, isArray bool) {
 		for i, size := range l.prevSizes {
 			if uint64(size) > gap {
 				l.tooBig[i]++
-			} else if uint64(size) == gap {
+			} else if a := l.alignment(); (uint64(size)+a-1)&^(a-1) == gap {
 				l.exact[i]++
 			}
 		}
@@ -70,6 +73,13 @@ func (l *layoutProbe) observe(id uint64, primBytes, refs int64, isArray bool) {
 			l.prevSizes[i] = layout.InstanceSize(primBytes, refs)
 		}
 	}
+}
+
+// alignment is the object alignment, judging by the ids so far: the largest power
+// of two dividing them all.
+func (l *layoutProbe) alignment() uint64 {
+	bits := l.idBits | types.MaxObjectAlignment
+	return max(bits&-bits, types.ObjectAlignment)
 }
 
 // reset forgets the previous object, when one had to be left out.
@@ -89,7 +99,9 @@ func (l *layoutProbe) best() (types.HeapLayout, bool) {
 	if best < 0 {
 		return types.HeapLayout{}, false
 	}
-	return probeLayouts[best], true
+	layout := probeLayouts[best]
+	layout.Alignment = int64(l.alignment())
+	return layout, true
 }
 
 // detectLayout picks the layout used to compute shallow sizes.

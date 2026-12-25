@@ -8,13 +8,18 @@ type HeapLayout struct {
 	ObjectHeader int64 // bytes before the first field
 	ArrayHeader  int64 // bytes before the first element (includes the length word)
 	RefSize      int64 // in-memory size of a reference (not the HPROF id size)
+	Alignment    int64 // allocation granularity; 0 means ObjectAlignment
 	// Verified is true when the layout was confirmed against object addresses in
 	// the dump, false when it is only the most likely default.
 	Verified bool
 }
 
 // ObjectAlignment is the allocation granularity of HotSpot (default) and ART.
-const ObjectAlignment = 8
+// HotSpot's -XX:ObjectAlignmentInBytes raises it, to at most MaxObjectAlignment.
+const (
+	ObjectAlignment    = 8
+	MaxObjectAlignment = 256
+)
 
 // Known layouts. The 64-bit HotSpot ones are told apart by the parser.
 var (
@@ -36,17 +41,20 @@ func (l HeapLayout) OrDefault() HeapLayout {
 	return l
 }
 
-func alignUp(n int64) int64 { return (n + ObjectAlignment - 1) &^ (ObjectAlignment - 1) }
+func (l HeapLayout) alignUp(n int64) int64 {
+	a := max(l.Alignment, ObjectAlignment)
+	return (n + a - 1) &^ (a - 1)
+}
 
 // InstanceSize is the shallow size of an instance with primBytes of primitive
 // fields and refs reference fields (including inherited ones).
 func (l HeapLayout) InstanceSize(primBytes, refs int64) int64 {
-	return alignUp(l.ObjectHeader + primBytes + refs*l.RefSize)
+	return l.alignUp(l.ObjectHeader + primBytes + refs*l.RefSize)
 }
 
 // ArraySize is the shallow size of an array of n elements of elemSize bytes.
 func (l HeapLayout) ArraySize(n, elemSize int64) int64 {
-	return alignUp(l.ArrayHeader + n*elemSize)
+	return l.alignUp(l.ArrayHeader + n*elemSize)
 }
 
 // PrimitiveArray is one primitive array. Primitive arrays are among the most

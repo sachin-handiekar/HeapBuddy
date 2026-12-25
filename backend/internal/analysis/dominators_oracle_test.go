@@ -53,12 +53,16 @@ func TestRetainedSizeMatchesDefinition(t *testing.T) {
 				usesClass[h.Objects[i].ClassId] = true
 			}
 		}
+		// What the GC roots reach is live. References to it from the rest, which
+		// stands for garbage, don't count.
 		var roots []uint64
+		live := map[uint64]bool{}
 		reachable := func(removed uint64) (seen map[uint64]bool, total int64) {
 			seen = map[uint64]bool{removed: true}
+			fromLive := true
 			var visit func(uint64)
 			visit = func(id uint64) {
-				if seen[id] {
+				if seen[id] || !fromLive && live[id] {
 					return
 				}
 				seen[id] = true
@@ -74,10 +78,22 @@ func TestRetainedSizeMatchesDefinition(t *testing.T) {
 				}
 			}
 			for _, id := range roots {
-				visit(id)
+				if _, fromLive = h.GCRoots[id]; fromLive {
+					visit(id)
+				}
+			}
+			for _, id := range roots {
+				if _, fromLive = h.GCRoots[id]; !fromLive {
+					visit(id)
+				}
 			}
 			return seen, total
 		}
+		for id := range h.GCRoots {
+			roots = append(roots, id)
+		}
+		live, _ = reachable(0)
+		roots = nil
 		for i := uint64(1); i <= uint64(n); i++ {
 			if _, root := h.GCRoots[i]; root || !hasHolder[i] {
 				roots = append(roots, i)

@@ -428,11 +428,16 @@ cd frontend && npx tsc --noEmit
 ## Accuracy
 
 HPROF files don't record object sizes, so HeapBuddy works out the JVM's object
-layout (header size, compressed or full-width references) and derives them. On
+layout (header size, compressed or full-width references, object alignment) and
+derives them. On
 HotSpot dumps the layout is verified against the dump itself: object ids are heap
 addresses, so a wrong layout would make neighbouring objects overlap. The CLI
 says whether the layout was verified or assumed. A truncated or damaged dump
 still produces a report, marked as possibly incomplete.
+
+An object's retained size is what would be freed if the object went away. Only
+objects that GC roots reach through strong references count as owners: neither
+uncollected garbage nor a soft or weak reference keeps anything alive.
 
 ## Large dumps
 
