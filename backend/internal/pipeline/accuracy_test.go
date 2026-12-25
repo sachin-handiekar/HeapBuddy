@@ -30,7 +30,7 @@ func analyzeDump(t *testing.T, b *hproftest.Builder) *Result {
 	if err := os.WriteFile(path, b.Build(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res, err := Analyze(path, false)
+	res, err := Analyze(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

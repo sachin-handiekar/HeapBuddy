@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -15,8 +16,8 @@ func oqlTestGraph() (*analysis.ReferenceGraph, *analysis.DominatorTree) {
 		strClass      = 10
 		mapClass      = 11
 	)
-	h := &analysis.HeapData{
-		Objects: map[uint64]*analysis.Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			s1: {ObjectId: s1, ClassId: strClass, Size: 24},
 			s2: {ObjectId: s2, ClassId: strClass, Size: 24},
 			s3: {ObjectId: s3, ClassId: strClass, Size: 24},
@@ -29,7 +30,7 @@ func oqlTestGraph() (*analysis.ReferenceGraph, *analysis.DominatorTree) {
 			mapClass: {ClassId: mapClass, ClassName: "java/util/HashMap"},
 		},
 	}
-	g := analysis.NewReferenceGraph(h)
+	g := analysis.NewReferenceGraph(h.Build())
 	return g, analysis.NewDominatorTree(g, 120)
 }
 

@@ -9,6 +9,8 @@ import (
 	"io"
 	"time"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
+	"github.com/sachin-handiekar/HeapBuddy/internal/offheap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -134,30 +136,33 @@ func (p *HProfParser) Parse() (stats *HeapStats, err error) {
 	// A malformed or hostile dump can drive the parser into an out-of-range slice
 	// or a bad cast; recover so a bad upload returns an error instead of crashing
 	// the server process.
+	arena := offheap.New(p.tempDir, p.offHeapFrom)
+	p.heap = heap.NewBuilder(arena)
 	defer func() {
 		if r := recover(); r != nil {
-			stats = nil
-			err = fmt.Errorf("malformed heap dump: %v", r)
+			if e, ok := r.(*offheap.Error); ok {
+				err = e
+			} else {
+				err = fmt.Errorf("malformed heap dump: %v", r)
+			}
 		}
+		if err != nil {
+			stats = nil
+			p.heap.Discard()
+		}
+		// Release the parse-time state; it is no longer needed.
+		p.heap, p.classFields, p.shapes, p.lastShape, p.pending = nil, nil, nil, nil, nil
 	}()
 
 	p.stats = &HeapStats{
-		ClassNameMap:    make(map[uint64]string),
-		StringMap:       make(map[uint64]string),
-		StringValues:    make(map[uint64]string),
-		StringBacking:   make(map[uint64]uint64),
-		CollectionSizes: make(map[uint64]int64),
-		SystemProps:     make(map[string]string),
-		Objects:         make(map[uint64]*types.Object),
-		Classes:         make(map[uint64]*types.ClassInfo),
-		ObjectArrays:    make(map[uint64]*types.Object),
-		GCRoots:         make(map[uint64]string),
-		StaticHolders:   make(map[uint64]*types.Object),
+		ClassNameMap: make(map[uint64]string),
+		StringMap:    make(map[uint64]string),
+		SystemProps:  make(map[string]string),
+		Classes:      p.heap.Heap().Classes,
+		GCRoots:      p.heap.Heap().GCRoots,
 	}
 	p.classFields = make(map[uint64][]hprofField)
 	p.shapes = make(map[uint64]*classShape)
-	p.arrayPayloads = make(map[uint64]arrayPayload)
-	p.stringCoder = make(map[uint64]int8)
 
 	if err := p.parseHeader(); err != nil {
 		return nil, fmt.Errorf("error parsing header: %w", err)
@@ -228,7 +233,9 @@ func (p *HProfParser) Parse() (stats *HeapStats, err error) {
 	if len(p.stats.Classes) == 0 && len(p.stats.StringMap) == 0 {
 		return nil, fmt.Errorf("no heap dump data found")
 	}
-	p.finish()
+	if err := p.finish(); err != nil {
+		return nil, err
+	}
 	return p.stats, nil
 }
 
@@ -255,8 +262,9 @@ func (p *HProfParser) loadClass(id uint64, name string) {
 func (p *HProfParser) class(id uint64) *types.ClassInfo {
 	ci, ok := p.stats.Classes[id]
 	if !ok {
-		ci = &types.ClassInfo{ClassId: id, ClassName: p.stats.ClassNameMap[id]}
-		p.stats.Classes[id] = ci
+		p.heap.Class(id)
+		ci = p.stats.Classes[id]
+		ci.ClassName = p.stats.ClassNameMap[id]
 	}
 	return ci
 }

@@ -203,10 +203,10 @@ func TestSparseArrayDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if stats.SparseArrayCount != 1 {
-		t.Errorf("SparseArrayCount = %d, want 1", stats.SparseArrayCount)
+	if stats.Heap.SparseArrayCount != 1 {
+		t.Errorf("SparseArrayCount = %d, want 1", stats.Heap.SparseArrayCount)
 	}
-	if stats.SparseArrayBytes != n {
-		t.Errorf("SparseArrayBytes = %d, want %d", stats.SparseArrayBytes, n)
+	if stats.Heap.SparseArrayBytes != n {
+		t.Errorf("SparseArrayBytes = %d, want %d", stats.Heap.SparseArrayBytes, n)
 	}
 }

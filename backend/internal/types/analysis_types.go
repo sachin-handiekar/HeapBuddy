@@ -1,11 +1,15 @@
 package types
 
+// MaxListed bounds the detail lists of a report. Counts and totals always cover
+// everything; only the listing of the smallest entries is cut.
+const MaxListed = 10_000
+
 // DuplicateStringGroup represents a group of String instances with the same value
 type DuplicateStringGroup struct {
 	Value       string
 	Count       int
-	WastedBytes int64 // (Count - 1) * size per instance
-	Instances   []uint64
+	WastedBytes int64    // (Count - 1) * size per instance
+	Instances   []uint64 // the first MaxListed ones
 }
 
 // DuplicateStringReport is the result of duplicate string analysis
@@ -57,6 +61,15 @@ type CollectionWasteReport struct {
 	TotalWastedBytes     int64
 	WastedPercent        float64
 	Collections          []CollectionWaste
+	ByClass              []CollectionClassWaste // covers all collections
+}
+
+// CollectionClassWaste sums the waste of one class's collections of one WasteType.
+type CollectionClassWaste struct {
+	ClassName   string
+	WasteType   string
+	Count       int
+	WastedBytes int64
 }
 
 // GCRootGroup represents objects reachable from a specific GC root type

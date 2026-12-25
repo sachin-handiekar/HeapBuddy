@@ -3,6 +3,7 @@ package analysis
 import (
 	"sort"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -46,7 +47,7 @@ func (dt *DominatorTree) LeakSuspects() []types.LeakSuspect {
 			out = append(out, dt.suspect(i, 1, dt.retained[i]))
 			continue
 		}
-		if dt.g.kinds[i-1] == kindStatic {
+		if dt.g.kinds[i-1] == heap.Static {
 			continue // distinct classes that happen to share a kind, not a group
 		}
 		name := dt.g.classNameAt(i - 1)
@@ -87,7 +88,7 @@ func (dt *DominatorTree) suspect(i int32, count int, retained int64) types.LeakS
 	return types.LeakSuspect{
 		ObjectID:             dt.g.ids[i-1],
 		ClassName:            dt.g.classNameAt(i - 1),
-		IsClass:              dt.g.kinds[i-1] == kindStatic,
+		IsClass:              dt.g.kinds[i-1] == heap.Static,
 		Count:                count,
 		RetainedBytes:        retained,
 		Percent:              percentOf(retained, dt.totalHeap),

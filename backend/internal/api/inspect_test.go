@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -16,8 +17,8 @@ func inspectTestGraph() *analysis.ReferenceGraph {
 		holderClass = 10
 		leafClass   = 11
 	)
-	h := &analysis.HeapData{
-		Objects: map[uint64]*analysis.Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			holderID: {ObjectId: holderID, ClassId: holderClass, Size: 32, References: []types.Reference{
 				{SourceId: holderID, TargetId: leafID, RefType: "child"},
 			}},
@@ -29,7 +30,7 @@ func inspectTestGraph() *analysis.ReferenceGraph {
 			leafClass:   {ClassId: leafClass, ClassName: "com/app/Leaf", InstanceCount: 1},
 		},
 	}
-	return analysis.NewReferenceGraph(h)
+	return analysis.NewReferenceGraph(h.Build())
 }
 
 // inspectTestDominators sizes the graph's 56-byte heap.

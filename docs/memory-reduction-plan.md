@@ -41,6 +41,15 @@ the interactive views — so they should be built on demand, not eagerly.
     and the boot sweep (`heapbuddy-*.hbgraph*`) catches anything left by a
     crash. This was the risk the original proposal flagged.
 
+- **Phase 4 (done):** analysis itself runs off the Go heap. The parser streams the
+  dump into flat tables (`internal/heap`) instead of maps of Go objects, and
+  those tables, the graph and the dominator computation live in memory-mapped
+  temp files once they are large (`internal/offheap`). Edge offsets are 64-bit.
+  Measured with the CLI: 236 MB dump, 1.86 GB -> 0.47 GB peak footprint and
+  4.3 s -> 1.5 s; 10 GB dump with 160M objects, 128 MB footprint, 5m52s, about
+  24 GB of temp disk (16 GB laptop, macOS). The sections below describe the
+  situation before these phases.
+
 ## Problem
 
 A ~2 GB `.hprof` can drive total process memory to ~12–15 GB and hang the host.

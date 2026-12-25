@@ -22,6 +22,7 @@ var (
 	generateJSON       bool
 	maxClasses         int
 	maxDuplicates      int
+	analyzeTempDir     string
 )
 
 // logf writes progress/diagnostic messages to stderr so that stdout carries
@@ -77,10 +78,11 @@ Example:
 		}
 
 		logf("Analyzing heap dump: %s (%s)\n", filename, formatBytes(fileInfo.Size()))
-		res, err := pipeline.Analyze(filename, debug)
+		res, err := pipeline.Analyze(filename, pipeline.Options{Debug: debug, TempDir: analyzeTempDir})
 		if err != nil {
 			return err
 		}
+		defer res.Close()
 		stats, fullReport, analyzer := res.Stats, res.Report, res.Analyzer
 		logf("Analysis complete.\n")
 		for _, w := range stats.Warnings {
@@ -155,7 +157,10 @@ Example:
 			entries = append(entries, classEntry{info, total})
 		}
 		sort.Slice(entries, func(i, j int) bool {
-			return entries[i].total > entries[j].total
+			if entries[i].total != entries[j].total {
+				return entries[i].total > entries[j].total
+			}
+			return entries[i].info.ClassName < entries[j].info.ClassName
 		})
 
 		count := 0
@@ -331,6 +336,8 @@ func init() {
 	analyzeCmd.Flags().BoolVar(&generateJSON, "json", false, "Output analysis results as JSON")
 	analyzeCmd.Flags().IntVar(&maxClasses, "max-classes", 10, "Maximum number of classes to display")
 	analyzeCmd.Flags().IntVar(&maxDuplicates, "max-duplicates", 10, "Maximum number of duplicates to display")
+
+	analyzeCmd.Flags().StringVar(&analyzeTempDir, "temp-dir", envStr("HEAPBUDDY_TEMP_DIR", ""), "Directory for the working files of large dumps (default: OS temp dir)")
 
 	// Accepted so existing scripts keep working: these results are now always
 	// part of the report, or (the load factor) never had an effect.

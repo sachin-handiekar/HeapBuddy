@@ -1,6 +1,6 @@
 //go:build windows
 
-package analysis
+package offheap
 
 import (
 	"os"
@@ -8,18 +8,23 @@ import (
 	"unsafe"
 )
 
-// mmapFile maps size bytes of f read-only. The returned release func unmaps;
-// the file descriptor may be closed as soon as this returns (the mapping holds
-// its own reference via the section handle). Note the Windows quirk this
-// design accommodates: a mapped file cannot be deleted, so callers must unmap
-// before removing the cache file — see graphMapping.release.
-func mmapFile(f *os.File, size int64) ([]byte, func(), error) {
-	h, err := syscall.CreateFileMapping(syscall.Handle(f.Fd()), nil, syscall.PAGE_READONLY,
+// Map maps size bytes of f. The returned func unmaps; f may be closed as soon as
+// this returns (the mapping holds its own reference via the section handle). A
+// mapped file cannot be deleted on Windows, so callers must unmap first.
+func Map(f *os.File, size int64, writable bool) ([]byte, func(), error) {
+	if int64(int(size)) != size {
+		return nil, nil, errTooLarge
+	}
+	protect, access := uint32(syscall.PAGE_READONLY), uint32(syscall.FILE_MAP_READ)
+	if writable {
+		protect, access = syscall.PAGE_READWRITE, syscall.FILE_MAP_WRITE
+	}
+	h, err := syscall.CreateFileMapping(syscall.Handle(f.Fd()), nil, protect,
 		uint32(size>>32), uint32(size), nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	addr, err := syscall.MapViewOfFile(h, syscall.FILE_MAP_READ, 0, 0, uintptr(size))
+	addr, err := syscall.MapViewOfFile(h, access, 0, 0, uintptr(size))
 	if err != nil {
 		_ = syscall.CloseHandle(h)
 		return nil, nil, err

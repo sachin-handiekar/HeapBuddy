@@ -4,20 +4,22 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"unsafe"
+
+	"github.com/sachin-handiekar/HeapBuddy/internal/offheap"
 )
 
 // Graph-cache file (Phase 2b of docs/memory-reduction-plan.md).
 //
-// The compact CSR reference graph is serialized to a flat binary file at
-// analysis time, while the parser's object maps are still alive. The first
-// interactive request then memory-maps this file instead of re-parsing the
-// dump: the numeric sections (node table, both CSR edge lists) and the decoded
-// java.lang.String values are used directly out of the mapping — off the Go
-// heap, invisible to the GC, paged in and out by the OS — so a multi-GB graph
-// costs near-zero Go heap and only its working set stays resident.
+// The reference graph is serialized to a flat binary file at analysis time, while
+// it is in memory. The first interactive request then memory-maps this file
+// instead of re-parsing the dump: the numeric sections and the String contents
+// are used directly out of the mapping — off the Go heap, invisible to the GC,
+// paged in and out by the OS — so a multi-GB graph costs near-zero Go heap and
+// only its working set stays resident.
 //
 // The file is a per-report cache in the server's temp dir, never portable:
 // values are written in NATIVE byte order and the loader rejects a file whose
@@ -25,23 +27,15 @@ import (
 // return an error and the caller falls back to a full re-parse, so a corrupt
 // or truncated cache can never produce wrong results.
 //
-// Layout: a fixed header of counts, then the sections below in fixed order,
-// each padded to 8-byte alignment so slices can be viewed in place:
-//
-//	ids, classIdx, sizes, kinds, outOff, outTarget, outLabel, outWeak,
-//	inOff, inSrc, inLabel, inWeak, labels(string table), classIDs,
-//	classNames(string table), classRefKind, instCounts, largest,
-//	rootIDs, rootLabelIdx, rootLabels(string table), strIDs, strOff, strBlob
-//
-// Small tables (labels, class names, root labels, per-class counts) are decoded
-// onto the heap at load — they are thousands of entries. The two potentially
-// huge string sections (root ids aside, the decoded String values) stay in the
-// mapping and are served lazily by binary search.
+// Layout: a fixed header of counts, then the sections in the order of writeTo,
+// each padded to 8-byte alignment so slices can be viewed in place. Small tables
+// (labels, class names, root labels, per-class counts) are decoded onto the heap
+// at load; they are thousands of entries.
 
 const (
-	graphFileMagic  = "HBGC0002"         // HeapBuddy Graph Cache, format 2 (weak-edge bitsets)
+	graphFileMagic  = "HBGC0003"         // HeapBuddy Graph Cache, format 3 (64-bit edge offsets)
 	graphFileEndian = 0x0123456789ABCDEF // written natively; mismatch = foreign file
-	graphHeaderSize = 8 + 8*8            // magic + endian + 7 counts
+	graphHeaderSize = 8 + 9*8            // magic + endian + 8 counts
 )
 
 // graphMapping owns the mmap backing a file-loaded graph. It is released by a
@@ -87,8 +81,7 @@ func (g *ReferenceGraph) WriteFile(path string) error {
 }
 
 func (g *ReferenceGraph) writeTo(f *os.File) error {
-	// Flatten the map-backed tables into the arrays the file stores. The graph
-	// being written was built in memory, so roots/strings are maps.
+	// Flatten the map-backed tables into the arrays the file stores.
 	rootIDs := make([]uint64, 0, len(g.roots))
 	for id := range g.roots {
 		rootIDs = append(rootIDs, id)
@@ -108,19 +101,6 @@ func (g *ReferenceGraph) writeTo(f *os.File) error {
 		rootLabelIdx[i] = p
 	}
 
-	strIDs := make([]uint64, 0, len(g.strings))
-	for id := range g.strings {
-		strIDs = append(strIDs, id)
-	}
-	sort.Slice(strIDs, func(i, j int) bool { return strIDs[i] < strIDs[j] })
-	strOff := make([]int64, len(strIDs)+1)
-	var blobLen int64
-	for i, id := range strIDs {
-		strOff[i] = blobLen
-		blobLen += int64(len(g.strings[id]))
-	}
-	strOff[len(strIDs)] = blobLen
-
 	instCounts := make([]int64, len(g.classIDs))
 	largest := make([]uint64, len(g.classIDs))
 	for i, cid := range g.classIDs {
@@ -133,9 +113,9 @@ func (g *ReferenceGraph) writeTo(f *os.File) error {
 	copy(header[:8], graphFileMagic)
 	binary.NativeEndian.PutUint64(header[8:], graphFileEndian)
 	for i, v := range []uint64{
-		uint64(len(g.ids)), uint64(len(g.outTarget)), uint64(len(g.inSrc)),
-		uint64(len(g.classIDs)), uint64(len(rootIDs)), uint64(len(strIDs)),
-		uint64(blobLen),
+		uint64(len(g.ids)), uint64(len(g.outNode)), uint64(len(g.inSrc)),
+		uint64(len(g.classIDs)), uint64(len(rootIDs)), uint64(len(g.strNode)),
+		uint64(len(g.strBlob)), uint64(len(g.extern)),
 	} {
 		binary.NativeEndian.PutUint64(header[16+8*i:], v)
 	}
@@ -146,9 +126,10 @@ func (g *ReferenceGraph) writeTo(f *os.File) error {
 	writeSlice(e, g.sizes)
 	writeSlice(e, g.kinds)
 	writeSlice(e, g.outOff)
-	writeSlice(e, g.outTarget)
+	writeSlice(e, g.outNode)
 	writeSlice(e, g.outLabel)
 	writeSlice(e, g.outWeak)
+	writeSlice(e, g.extern)
 	writeSlice(e, g.inOff)
 	writeSlice(e, g.inSrc)
 	writeSlice(e, g.inLabel)
@@ -162,11 +143,10 @@ func (g *ReferenceGraph) writeTo(f *os.File) error {
 	writeSlice(e, rootIDs)
 	writeSlice(e, rootLabelIdx)
 	e.stringTable(rootLabels)
-	writeSlice(e, strIDs)
-	writeSlice(e, strOff)
-	for _, id := range strIDs {
-		e.raw([]byte(g.strings[id]))
-	}
+	writeSlice(e, g.strNode)
+	writeSlice(e, g.strOff)
+	writeSlice(e, g.strLen)
+	writeSlice(e, g.strBlob)
 	e.pad()
 	return e.err
 }
@@ -190,7 +170,7 @@ func LoadGraphFile(path string) (*ReferenceGraph, error) {
 	if size < graphHeaderSize {
 		return nil, fmt.Errorf("graph cache %s: too small (%d bytes)", path, size)
 	}
-	data, unmap, err := mmapFile(f, size)
+	data, unmap, err := offheap.Map(f, size, false)
 	if err != nil {
 		return nil, fmt.Errorf("graph cache %s: mmap: %w", path, err)
 	}
@@ -201,6 +181,7 @@ func LoadGraphFile(path string) (*ReferenceGraph, error) {
 	}
 	m := &graphMapping{unmap: unmap, path: path}
 	g.backing = m
+	g.arena = offheap.New(filepath.Dir(path), offheap.DefaultThreshold) // for the dominator tree
 	runtime.SetFinalizer(m, (*graphMapping).release)
 	return g, nil
 }
@@ -212,7 +193,7 @@ func decodeGraph(data []byte, path string) (*ReferenceGraph, error) {
 	if binary.NativeEndian.Uint64(data[8:]) != graphFileEndian {
 		return nil, fmt.Errorf("byte order mismatch (cache from another machine?)")
 	}
-	var counts [7]uint64
+	var counts [8]uint64
 	for i := range counts {
 		counts[i] = binary.NativeEndian.Uint64(data[16+8*i:])
 	}
@@ -225,7 +206,7 @@ func decodeGraph(data []byte, path string) (*ReferenceGraph, error) {
 		}
 	}
 	nNodes, nOut, nIn := counts[0], counts[1], counts[2]
-	nClasses, nRoots, nStrings, blobLen := counts[3], counts[4], counts[5], counts[6]
+	nClasses, nRoots, nStrings, blobLen, nExtern := counts[3], counts[4], counts[5], counts[6], counts[7]
 
 	d := &graphDecoder{data: data, off: graphHeaderSize}
 	g := &ReferenceGraph{}
@@ -233,11 +214,12 @@ func decodeGraph(data []byte, path string) (*ReferenceGraph, error) {
 	g.classIdx = viewSlice[int32](d, nNodes)
 	g.sizes = viewSlice[int64](d, nNodes)
 	g.kinds = viewSlice[uint8](d, nNodes)
-	g.outOff = viewSlice[int32](d, offLen(nNodes))
-	g.outTarget = viewSlice[uint64](d, nOut)
+	g.outOff = viewSlice[int64](d, offLen(nNodes))
+	g.outNode = viewSlice[int32](d, nOut)
 	g.outLabel = viewSlice[int32](d, nOut)
 	g.outWeak = viewSlice[uint64](d, uint64(bitsetWords(int(nOut))))
-	g.inOff = viewSlice[int32](d, offLen(nNodes))
+	g.extern = viewSlice[uint64](d, nExtern)
+	g.inOff = viewSlice[int64](d, offLen(nNodes))
 	g.inSrc = viewSlice[int32](d, nIn)
 	g.inLabel = viewSlice[int32](d, nIn)
 	g.inWeak = viewSlice[uint64](d, uint64(bitsetWords(int(nIn))))
@@ -250,9 +232,10 @@ func decodeGraph(data []byte, path string) (*ReferenceGraph, error) {
 	g.rootIDs = viewSlice[uint64](d, nRoots)
 	g.rootLabelIdx = viewSlice[int32](d, nRoots)
 	g.rootLabels = d.stringTable()
-	g.strIDs = viewSlice[uint64](d, nStrings)
-	g.strOff = viewSlice[int64](d, offLen(nStrings))
-	g.strBlob = d.bytes(blobLen)
+	g.strNode = viewSlice[int32](d, nStrings)
+	g.strOff = viewSlice[int64](d, nStrings)
+	g.strLen = viewSlice[uint32](d, nStrings)
+	g.strBlob = viewSlice[byte](d, blobLen)
 	d.padCheck()
 	if d.err != nil {
 		return nil, d.err
@@ -294,7 +277,7 @@ func (g *ReferenceGraph) validate() error {
 	if len(g.outOff) != n+1 && !(n == 0 && len(g.outOff) == 1) {
 		return fmt.Errorf("outOff length %d for %d nodes", len(g.outOff), n)
 	}
-	check := func(name string, off []int32, edges int, labels []int32) error {
+	check := func(name string, off []int64, edges int, labels []int32) error {
 		if len(off) > 0 {
 			if off[0] != 0 || int(off[len(off)-1]) != edges {
 				return fmt.Errorf("%s bounds [%d,%d] for %d edges", name, off[0], off[len(off)-1], edges)
@@ -306,17 +289,22 @@ func (g *ReferenceGraph) validate() error {
 			}
 		}
 		for _, l := range labels {
-			if int(l) >= len(g.labels) || l < 0 {
+			if int(l) >= len(g.labels) { // negative: an array index
 				return fmt.Errorf("%s label index %d out of range", name, l)
 			}
 		}
 		return nil
 	}
-	if err := check("outOff", g.outOff, len(g.outTarget), g.outLabel); err != nil {
+	if err := check("outOff", g.outOff, len(g.outNode), g.outLabel); err != nil {
 		return err
 	}
 	if err := check("inOff", g.inOff, len(g.inSrc), g.inLabel); err != nil {
 		return err
+	}
+	for _, j := range g.outNode {
+		if int(j) >= n || int(^j) >= len(g.extern) {
+			return fmt.Errorf("outNode %d out of range", j)
+		}
 	}
 	for _, s := range g.inSrc {
 		if int(s) >= n || s < 0 {
@@ -324,7 +312,7 @@ func (g *ReferenceGraph) validate() error {
 		}
 	}
 	for _, ci := range g.classIdx {
-		if int(ci) >= len(g.classIDs) {
+		if int(ci) >= len(g.classIDs) || ci < 0 {
 			return fmt.Errorf("class index %d out of range", ci)
 		}
 	}
@@ -338,14 +326,9 @@ func (g *ReferenceGraph) validate() error {
 			return fmt.Errorf("class ref-kind %d out of range", k)
 		}
 	}
-	if ln := len(g.strOff); ln > 0 {
-		if g.strOff[0] != 0 || g.strOff[ln-1] != int64(len(g.strBlob)) {
-			return fmt.Errorf("string offsets [%d,%d] for blob of %d", g.strOff[0], g.strOff[ln-1], len(g.strBlob))
-		}
-		for i := 1; i < ln; i++ {
-			if g.strOff[i] < g.strOff[i-1] {
-				return fmt.Errorf("string offsets not monotonic at %d", i)
-			}
+	for i, off := range g.strOff {
+		if end := off + int64(g.strLen[i]&strLenMask); off < 0 || end < off || end > int64(len(g.strBlob)) {
+			return fmt.Errorf("string content [%d,%d) for blob of %d", off, end, len(g.strBlob))
 		}
 	}
 	return nil
@@ -378,7 +361,7 @@ func (e *graphEncoder) pad() {
 }
 
 // writeSlice writes a numeric slice as raw native-order bytes, 8-byte aligned.
-func writeSlice[T uint8 | int32 | int64 | uint64](e *graphEncoder, s []T) {
+func writeSlice[T uint8 | uint32 | int32 | int64 | uint64](e *graphEncoder, s []T) {
 	e.pad()
 	if len(s) == 0 {
 		return
@@ -397,21 +380,12 @@ func (e *graphEncoder) stringTable(ss []string) {
 	for i, s := range ss {
 		lens[i] = uint32(len(s))
 	}
-	writeSlice(e, lensAsInt32(lens))
+	writeSlice(e, lens)
 	e.pad() // the reader aligns before every section, including the blob
 	for _, s := range ss {
 		e.raw([]byte(s))
 	}
 	e.pad()
-}
-
-// lensAsInt32 reinterprets a []uint32 as []int32 for writeSlice's constraint;
-// the bit patterns are identical and lengths never exceed MaxInt32.
-func lensAsInt32(u []uint32) []int32 {
-	if len(u) == 0 {
-		return nil
-	}
-	return unsafe.Slice((*int32)(unsafe.Pointer(&u[0])), len(u))
 }
 
 // graphDecoder walks the mapped bytes, handing out in-place views.
@@ -452,7 +426,7 @@ func (d *graphDecoder) padCheck() { d.align() }
 // viewSlice returns an in-place typed view over the next section. The section
 // start is 8-byte aligned (as written), which satisfies alignment for every
 // element type used.
-func viewSlice[T uint8 | int32 | int64 | uint64](d *graphDecoder, n uint64) []T {
+func viewSlice[T uint8 | uint32 | int32 | int64 | uint64](d *graphDecoder, n uint64) []T {
 	var t T
 	sz := uint64(unsafe.Sizeof(t))
 	b := d.bytes(n * sz)

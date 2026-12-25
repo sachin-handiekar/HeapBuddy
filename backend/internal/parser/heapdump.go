@@ -3,10 +3,10 @@ package parser
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"hash/maphash"
 	"strings"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -109,7 +109,7 @@ func (p *HProfParser) parseClassDump(r *recordReader) {
 		p.skipValue(r)
 	}
 
-	var statics []types.Reference
+	firstStatic := p.heap.NextEdge()
 	for n := r.u2(); n > 0 && r.err == nil; n-- {
 		nameID := r.id()
 		t := HProfValueType(r.u1())
@@ -118,9 +118,7 @@ func (p *HProfParser) parseClassDump(r *recordReader) {
 			continue
 		}
 		if target := r.id(); target != 0 {
-			statics = append(statics, types.Reference{
-				SourceId: classID, TargetId: target, RefType: p.stats.StringMap[nameID],
-			})
+			p.heap.Edge(target, p.heap.Label(p.stats.StringMap[nameID]))
 		}
 	}
 
@@ -144,13 +142,12 @@ func (p *HProfParser) parseClassDump(r *recordReader) {
 	ci := p.class(classID)
 	ci.SuperClassId = superID
 	ci.LoaderClass = loaderID
-	if len(statics) > 0 {
-		p.stats.StaticHolders[classID] = &types.Object{
-			ObjectId:   classID,
-			ClassId:    classID,
-			Size:       0, // synthetic node; the class's own memory isn't counted here
-			References: statics,
-		}
+	delete(p.shapes, classID)
+	p.lastShape = nil
+	if n := p.heap.NextEdge() - firstStatic; n > 0 {
+		p.heap.Node(heap.Node{ // size 0: the class's own memory isn't counted
+			ID: classID, Kind: heap.Static, Class: p.heap.Class(classID), First: firstStatic, Edges: uint32(n),
+		})
 	}
 }
 
@@ -164,13 +161,21 @@ func (p *HProfParser) skipTyped(r *recordReader, t HProfValueType) {
 	r.skip(int64(n))
 }
 
-// classShape is a class's instance fields with the inherited ones appended, in
-// the order their values appear in an INSTANCE_DUMP.
+// classShape says where in an INSTANCE_DUMP's field block the values the analysis
+// needs are. The block holds the class's own fields, then each superclass's.
 type classShape struct {
-	fields    []hprofField
-	refs      int64
-	isString  bool
-	sizeField string // element-count field, for java.util collections
+	class    int32
+	refs     []refField
+	isString bool
+	coder    int // offset of a String's coder field, or -1
+	count    int // offset of a java.util collection's element count, or -1
+	countLen int
+}
+
+type refField struct {
+	off     int
+	label   int32
+	backing bool // a String's value field
 }
 
 // collectionSizeFields names the field holding the element count, for the
@@ -184,13 +189,19 @@ var collectionSizeFields = map[string]string{
 	"java.util.concurrent.ConcurrentHashMap": "baseCount",
 }
 
-// shape returns the flattened fields of a class. complete is false while a class
-// in the hierarchy has not been dumped yet.
+// shape returns the shape of a class. complete is false while a class in the
+// hierarchy has not been dumped yet.
 func (p *HProfParser) shape(classID uint64) (s *classShape, complete bool) {
+	if p.lastShape != nil && p.lastClass == classID {
+		return p.lastShape, true // objects of one class often come in a row
+	}
 	if s, ok := p.shapes[classID]; ok {
+		p.lastClass, p.lastShape = classID, s
 		return s, true
 	}
-	s = &classShape{}
+	s = &classShape{class: p.heap.Class(classID), coder: -1, count: -1}
+	countField := ""
+	off := 0
 	const maxDepth = 1000 // guards against a cycle in a corrupt hierarchy
 	depth := 0
 	for id := classID; id != 0 && depth < maxDepth; depth++ {
@@ -198,19 +209,27 @@ func (p *HProfParser) shape(classID uint64) (s *classShape, complete bool) {
 		if !ok {
 			return s, false
 		}
-		s.fields = append(s.fields, fields...)
 		ci := p.class(id)
 		name := strings.ReplaceAll(ci.ClassName, "/", ".")
 		s.isString = s.isString || name == "java.lang.String"
-		if s.sizeField == "" {
-			s.sizeField = collectionSizeFields[name]
+		if countField == "" {
+			countField = collectionSizeFields[name]
+		}
+		for _, f := range fields {
+			size := p.valueSize(f.Type)
+			switch {
+			case f.Type == HProfValueType_OBJECT:
+				s.refs = append(s.refs, refField{off, p.heap.Label(f.Name), s.isString && f.Name == "value"})
+			case s.isString && f.Name == "coder" && f.Type == HProfValueType_BYTE:
+				s.coder = off
+			case countField != "" && f.Name == countField && (f.Type == HProfValueType_INT || f.Type == HProfValueType_LONG):
+				// The collection's own field, not a subclass's namesake: that one
+				// comes before countField is known.
+				s.count, s.countLen = off, size
+			}
+			off += size
 		}
 		id = ci.SuperClassId
-	}
-	for _, f := range s.fields {
-		if f.Type == HProfValueType_OBJECT {
-			s.refs++
-		}
 	}
 	p.shapes[classID] = s
 	return s, true
@@ -219,8 +238,8 @@ func (p *HProfParser) shape(classID uint64) (s *classShape, complete bool) {
 // pendingInstance is an instance read before its class was dumped. HotSpot
 // writes classes first; Android interleaves them.
 type pendingInstance struct {
-	obj  *types.Object
-	data []byte
+	id, classID uint64
+	data        []byte
 }
 
 func (p *HProfParser) parseInstanceDump(r *recordReader) {
@@ -228,13 +247,11 @@ func (p *HProfParser) parseInstanceDump(r *recordReader) {
 	r.u4() // stack trace serial number
 	classID := r.id()
 	n := int64(r.u4())
-	obj := &types.Object{ObjectId: id, ClassId: classID}
 
 	shape, complete := p.shape(classID)
 	if !complete {
 		if data := r.bytes(n); r.err == nil {
-			p.stats.Objects[id] = obj
-			p.pending = append(p.pending, pendingInstance{obj, data})
+			p.pending = append(p.pending, pendingInstance{id, classID, data})
 			p.layouts.reset()
 		}
 		return
@@ -251,75 +268,46 @@ func (p *HProfParser) parseInstanceDump(r *recordReader) {
 	if r.err != nil {
 		return
 	}
-	p.stats.Objects[id] = obj
-	p.decodeInstance(obj, shape, data)
-	p.layouts.observe(id, n-shape.refs*int64(p.identifierSize), shape.refs, false)
+	p.addInstance(id, shape, data)
+	refs := int64(len(shape.refs))
+	p.layouts.observe(id, n-refs*int64(p.identifierSize), refs, false)
 }
 
-// decodeInstance records an instance's object references, plus the few primitive
-// fields the analysis needs. Until finish computes the shallow size, obj.Size
-// holds the size of the field block.
-func (p *HProfParser) decodeInstance(obj *types.Object, shape *classShape, data []byte) {
-	obj.Size = int64(len(data))
-	if shape.isString {
-		p.stringCoder[obj.ObjectId] = 0 // LATIN1, unless a coder field says otherwise
+// addInstance records an instance and its object references. Until finish
+// computes the shallow size, Size holds the size of the field block.
+func (p *HProfParser) addInstance(id uint64, shape *classShape, data []byte) {
+	n := heap.Node{
+		ID: id, Kind: heap.Instance, Class: shape.class,
+		First: p.heap.NextEdge(), Size: int64(len(data)),
 	}
-	off := 0
-	for _, f := range shape.fields {
-		size := p.valueSize(f.Type)
-		if off+size > len(data) {
-			return
+	for _, f := range shape.refs {
+		if f.off+p.identifierSize > len(data) {
+			break
 		}
-		v := data[off : off+size]
-		off += size
-		switch {
-		case f.Type == HProfValueType_OBJECT:
-			target := readIDFromBytes(v, p.identifierSize)
-			if target == 0 {
-				continue
-			}
-			if obj.References == nil {
-				obj.References = make([]types.Reference, 0, shape.refs)
-			}
-			obj.References = append(obj.References, types.Reference{
-				SourceId: obj.ObjectId, TargetId: target, RefType: f.Name,
-			})
-			if shape.isString && f.Name == "value" {
-				p.stats.StringBacking[obj.ObjectId] = target
-			}
-		case shape.isString && f.Name == "coder" && f.Type == HProfValueType_BYTE:
-			p.stringCoder[obj.ObjectId] = int8(v[0])
-		case shape.sizeField != "" && f.Name == shape.sizeField:
-			// The last match is the one declared furthest up, i.e. the
-			// collection's own field rather than a subclass's namesake.
-			switch f.Type {
-			case HProfValueType_INT:
-				p.stats.CollectionSizes[obj.ObjectId] = int64(int32(binary.BigEndian.Uint32(v)))
-			case HProfValueType_LONG:
-				p.stats.CollectionSizes[obj.ObjectId] = int64(binary.BigEndian.Uint64(v))
-			}
+		target := readIDFromBytes(data[f.off:], p.identifierSize)
+		if target == 0 {
+			continue
+		}
+		p.heap.Edge(target, f.label)
+		if f.backing {
+			n.Aux = target
+			n.Flags |= heap.HasAux
 		}
 	}
-}
-
-// maxElementLabels bounds the shared table of "[i]" edge labels. Elements past
-// it keep their edge, and so count fully toward retained sizes, but share one
-// label.
-const maxElementLabels = 1 << 16
-
-var elementLabels = func() []string {
-	labels := make([]string, maxElementLabels)
-	for i := range labels {
-		labels[i] = fmt.Sprintf("[%d]", i)
+	if shape.coder >= 0 && shape.coder < len(data) && data[shape.coder] == 1 {
+		n.Flags |= heap.UTF16
 	}
-	return labels
-}()
-
-func elementLabel(i int64) string {
-	if i < maxElementLabels {
-		return elementLabels[i]
+	if shape.count >= 0 && shape.count+shape.countLen <= len(data) {
+		v := data[shape.count:]
+		if shape.countLen == 4 {
+			n.Aux = uint64(int64(int32(binary.BigEndian.Uint32(v))))
+		} else {
+			n.Aux = binary.BigEndian.Uint64(v)
+		}
+		n.Flags |= heap.HasAux
 	}
-	return "[65536+]"
+	n.Edges = uint32(p.heap.NextEdge() - n.First)
+	p.heap.Node(n)
 }
 
 func (p *HProfParser) parseObjectArrayDump(r *recordReader) {
@@ -335,7 +323,7 @@ func (p *HProfParser) parseObjectArrayDump(r *recordReader) {
 		return
 	}
 
-	var refs []types.Reference
+	first := p.heap.NextEdge()
 	perChunk := int64(len(p.scratch)) / idSize
 	for i := int64(0); i < length; {
 		n := min(perChunk, length-i)
@@ -346,13 +334,14 @@ func (p *HProfParser) parseObjectArrayDump(r *recordReader) {
 		}
 		for ; len(chunk) > 0; chunk, i = chunk[idSize:], i+1 {
 			if target := readIDFromBytes(chunk, p.identifierSize); target != 0 {
-				refs = append(refs, types.Reference{SourceId: id, TargetId: target, RefType: elementLabel(i)})
+				p.heap.Edge(target, heap.ElementLabel(i))
 			}
 		}
 	}
-	p.stats.ObjectArrays[id] = &types.Object{
-		ObjectId: id, ClassId: classID, Length: int32(length), References: refs,
-	}
+	p.heap.Node(heap.Node{
+		ID: id, Kind: heap.Array, Class: p.heap.Class(classID), Length: uint32(length),
+		First: first, Edges: uint32(p.heap.NextEdge() - first),
+	})
 	p.layouts.observe(id, 0, length, true)
 }
 
@@ -369,26 +358,20 @@ func (p *HProfParser) parsePrimitiveArrayDump(r *recordReader, hasData bool) {
 		return
 	}
 	size := int64(length) * elemSize
-	arr := types.PrimitiveArray{ID: id, Length: length, Type: uint8(t)}
+	arr := heap.Node{
+		ID: id, Kind: heap.Primitive, Class: p.primitiveClass(t), Length: length, Elem: uint8(t),
+		First: -1, Flags: heap.HasAux,
+	}
 
-	switch {
-	case !hasData:
-		arr.Hash = id // unknown content: equal to nothing else
-	case (t == HProfValueType_BYTE || t == HProfValueType_CHAR) && size <= maxStringBackingBytes:
+	if !hasData {
+		arr.Aux = id // unknown content: equal to nothing else
+	} else {
 		// Possibly the backing store of a java.lang.String; keep the content so
 		// the value can be resolved later.
-		data := r.bytes(size)
-		if r.err != nil {
-			return
+		keep := (t == HProfValueType_BYTE || t == HProfValueType_CHAR) && size <= maxStringBackingBytes
+		if keep {
+			arr.First = p.heap.NextPayload()
 		}
-		arr.Hash = maphash.Bytes(p.hashSeed, data)
-		var zeros int64
-		if size >= sparseArrayMinBytes {
-			zeros = int64(bytes.Count(data, zeroByte))
-		}
-		arr.Sparse = p.recordArrayWaste(size, zeros)
-		p.arrayPayloads[id] = arrayPayload{elemType: t, data: data}
-	default:
 		var h maphash.Hash
 		h.SetSeed(p.hashSeed)
 		var zeros int64
@@ -402,26 +385,40 @@ func (p *HProfParser) parsePrimitiveArrayDump(r *recordReader, hasData bool) {
 			if size >= sparseArrayMinBytes {
 				zeros += int64(bytes.Count(chunk, zeroByte))
 			}
+			if keep {
+				p.heap.Content(chunk)
+			}
 			left -= int64(len(chunk))
 		}
-		arr.Hash = h.Sum64()
-		arr.Sparse = p.recordArrayWaste(size, zeros)
+		arr.Aux = h.Sum64()
+		if p.recordArrayWaste(size, zeros) {
+			arr.Flags |= heap.Sparse
+		}
 	}
-	p.stats.PrimArrays = append(p.stats.PrimArrays, arr)
+	p.heap.Node(arr)
 	p.layouts.observe(id, size, 0, true)
 }
 
+// primitiveClass returns the index of a primitive array's synthetic class.
+func (p *HProfParser) primitiveClass(t HProfValueType) int32 {
+	id := types.PrimitiveArrayClassID(uint8(t))
+	if ci := p.class(id); ci.ClassName == "" {
+		ci.ClassName = primArrayClassName(t)
+	}
+	return p.heap.Class(id)
+}
+
 // finish runs once the whole dump has been read: it decodes instances that
-// preceded their class, resolves strings, and derives shallow sizes and totals.
-func (p *HProfParser) finish() {
+// preceded their class, and derives shallow sizes and totals.
+func (p *HProfParser) finish() error {
 	s := p.stats
 	incomplete := 0
 	for _, pi := range p.pending {
-		shape, complete := p.shape(pi.obj.ClassId)
+		shape, complete := p.shape(pi.classID)
 		if !complete {
 			incomplete++
 		}
-		p.decodeInstance(pi.obj, shape, pi.data)
+		p.addInstance(pi.id, shape, pi.data)
 	}
 	p.pending = nil
 	if incomplete > 0 {
@@ -429,59 +426,61 @@ func (p *HProfParser) finish() {
 	}
 
 	s.Layout = p.detectLayout()
-	p.computeSizes()
-	p.resolveStringValues()
-	p.findJVMVersion()
-
-	for _, id := range s.ThreadRoots {
-		if o, ok := s.Objects[id]; ok {
-			o.IsThread = true
-		}
+	h, err := p.heap.Finish()
+	if err != nil {
+		return err
 	}
+	h.Layout = s.Layout
+	h.Threads = s.ThreadRoots
+	s.Heap = h
+	p.computeSizes(h)
+	p.findJVMVersion(h)
+
 	s.HeapSummary = &HeapSummary{
 		TotalLiveBytes:          uint64(s.TotalBytes),
 		TotalLiveInstances:      uint64(s.ObjectCount),
 		TotalBytesAllocated:     uint64(s.TotalBytes),
 		TotalInstancesAllocated: uint64(s.ObjectCount),
 	}
+	return nil
 }
 
 // computeSizes sets every object's shallow size and the per-class and overall
 // totals, so that they agree by construction.
-func (p *HProfParser) computeSizes() {
+func (p *HProfParser) computeSizes(h *heap.Heap) {
 	s := p.stats
-	for _, o := range s.Objects {
-		var refs int64
-		if shape, ok := p.shapes[o.ClassId]; ok {
-			refs = shape.refs
+	classes := make([]*types.ClassInfo, len(h.ClassIDs))
+	refs := make([]int64, len(h.ClassIDs))
+	for i, id := range h.ClassIDs {
+		classes[i] = h.Classes[id]
+		if shape, ok := p.shapes[id]; ok {
+			refs[i] = int64(len(shape.refs))
 		}
-		o.Size = s.Layout.InstanceSize(o.Size-refs*int64(p.identifierSize), refs)
-		ci := p.class(o.ClassId)
-		ci.InstanceCount++
-		ci.InstanceSize += o.Size
-		s.InstanceBytes += o.Size
 	}
-	for _, o := range s.ObjectArrays {
-		o.Size = s.Layout.ArraySize(int64(o.Length), s.Layout.RefSize)
-		ci := p.class(o.ClassId)
-		ci.IsArray = true
-		ci.InstanceCount++
-		ci.ArrayBytes += o.Size
-		s.ArrayBytes += o.Size
-	}
-	for _, a := range s.PrimArrays {
-		size := s.Layout.ArraySize(int64(a.Length), types.PrimitiveSize(a.Type))
-		ci := p.class(types.PrimitiveArrayClassID(a.Type))
-		if !ci.IsArray {
+	for i := range h.Nodes {
+		n := &h.Nodes[i]
+		ci := classes[n.Class]
+		switch n.Kind {
+		case heap.Static:
+			continue
+		case heap.Instance:
+			n.Size = s.Layout.InstanceSize(n.Size-refs[n.Class]*int64(p.identifierSize), refs[n.Class])
+			ci.InstanceSize += n.Size
+			s.InstanceBytes += n.Size
+		default:
+			elemSize := s.Layout.RefSize
+			if n.Kind == heap.Primitive {
+				elemSize = types.PrimitiveSize(n.Elem)
+			}
+			n.Size = s.Layout.ArraySize(int64(n.Length), elemSize)
 			ci.IsArray = true
-			ci.ClassName = primArrayClassName(HProfValueType(a.Type))
+			ci.ArrayBytes += n.Size
+			s.ArrayBytes += n.Size
+			s.ArrayCount++
 		}
 		ci.InstanceCount++
-		ci.ArrayBytes += size
-		s.ArrayBytes += size
+		s.ObjectCount++
 	}
-	s.ArrayCount = int64(len(s.ObjectArrays) + len(s.PrimArrays))
-	s.ObjectCount = int64(len(s.Objects)) + s.ArrayCount
 	s.TotalBytes = s.InstanceBytes + s.ArrayBytes
 	s.ClassCount = int64(len(s.Classes))
 	for _, ci := range s.Classes {
@@ -496,21 +495,27 @@ func (p *HProfParser) computeSizes() {
 }
 
 // findJVMVersion reads the version constants the JDK keeps in static fields.
-func (p *HProfParser) findJVMVersion() {
-	for id, holder := range p.stats.StaticHolders {
-		switch p.class(id).ClassName {
-		case "java/lang/VersionProps", "sun/misc/Version":
-		default:
+func (p *HProfParser) findJVMVersion(h *heap.Heap) {
+	for id, ci := range h.Classes {
+		if ci.ClassName != "java/lang/VersionProps" && ci.ClassName != "sun/misc/Version" {
 			continue
 		}
-		for _, ref := range holder.References {
-			v, ok := p.stats.StringValues[ref.TargetId]
-			switch {
-			case !ok:
-			case ref.RefType == "java_version":
-				p.stats.SystemProps["java.version"] = v
-			case ref.RefType == "java_runtime_version":
-				p.stats.SystemProps["java.runtime.version"] = v
+		holder := h.Find(id)
+		if holder == nil || holder.Kind != heap.Static {
+			continue
+		}
+		for e := holder.First; e < holder.First+int64(holder.Edges); e++ {
+			key := ""
+			switch heap.Label(h.Labels, h.EdgeLabels[e]) {
+			case "java_version":
+				key = "java.version"
+			case "java_runtime_version":
+				key = "java.runtime.version"
+			default:
+				continue
+			}
+			if v, ok := h.StringValue(h.Targets[e]); ok {
+				p.stats.SystemProps[key] = v
 			}
 		}
 	}

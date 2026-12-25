@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 )
 
 // sampleHPROFPath returns the absolute path to the sample.hprof file.
@@ -101,18 +103,26 @@ func TestEndToEnd_ParseAndVerify(t *testing.T) {
 	})
 
 	t.Run("StringValues", func(t *testing.T) {
-		if len(stats.StringValues) == 0 {
+		var values []string
+		for _, n := range stats.Heap.Nodes {
+			if n.Kind == heap.Instance && stats.Classes[stats.Heap.ClassIDs[n.Class]].ClassName == "java/lang/String" {
+				if v, ok := stats.Heap.StringValue(n.ID); ok {
+					values = append(values, v)
+				}
+			}
+		}
+		if len(values) == 0 {
 			t.Fatal("expected resolved java.lang.String values, got none")
 		}
 		// Resolved values should never exceed the number of String instances.
-		if int64(len(stats.StringValues)) > stats.JavaStringCount {
+		if int64(len(values)) > stats.JavaStringCount {
 			t.Errorf("resolved %d string values but only %d String instances exist",
-				len(stats.StringValues), stats.JavaStringCount)
+				len(values), stats.JavaStringCount)
 		}
 		// At least some values should decode to printable ASCII (class names,
 		// field names, etc.), confirming the decoder is not producing garbage.
 		printable := 0
-		for _, v := range stats.StringValues {
+		for _, v := range values {
 			if v == "" {
 				continue
 			}
@@ -130,16 +140,16 @@ func TestEndToEnd_ParseAndVerify(t *testing.T) {
 		if printable == 0 {
 			t.Error("no resolved string decoded to printable ASCII — decoder likely broken")
 		}
-		t.Logf("Resolved %d string values (%d printable-ASCII)", len(stats.StringValues), printable)
+		t.Logf("Resolved %d string values (%d printable-ASCII)", len(values), printable)
 	})
 
 	t.Run("References", func(t *testing.T) {
 		withRefs := 0
 		totalRefs := 0
-		for _, obj := range stats.Objects {
-			if len(obj.References) > 0 {
+		for _, n := range stats.Heap.Nodes {
+			if n.Kind == heap.Instance && n.Edges > 0 {
 				withRefs++
-				totalRefs += len(obj.References)
+				totalRefs += int(n.Edges)
 			}
 		}
 		if totalRefs == 0 {
@@ -149,15 +159,15 @@ func TestEndToEnd_ParseAndVerify(t *testing.T) {
 	})
 
 	t.Run("Objects", func(t *testing.T) {
-		if len(stats.Objects) == 0 {
+		if len(stats.Heap.Nodes) == 0 {
 			t.Fatal("no objects parsed")
 		}
-		for _, obj := range stats.Objects {
+		for _, obj := range stats.Heap.Nodes {
 			if obj.Size < 0 {
-				t.Errorf("object 0x%x has negative size %d", obj.ObjectId, obj.Size)
+				t.Errorf("object 0x%x has negative size %d", obj.ID, obj.Size)
 			}
 		}
-		t.Logf("Objects: %d parsed", len(stats.Objects))
+		t.Logf("Objects: %d parsed", len(stats.Heap.Nodes))
 	})
 
 	t.Run("HeapSummary", func(t *testing.T) {

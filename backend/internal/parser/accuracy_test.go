@@ -7,6 +7,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
@@ -35,14 +36,10 @@ func TestSizesMatchObjectAddresses(t *testing.T) {
 	}
 	var all []obj
 	var total int64
-	for _, o := range stats.Objects {
-		all = append(all, obj{o.ObjectId, o.Size})
-	}
-	for _, o := range stats.ObjectArrays {
-		all = append(all, obj{o.ObjectId, o.Size})
-	}
-	for _, a := range stats.PrimArrays {
-		all = append(all, obj{a.ID, stats.Layout.ArraySize(int64(a.Length), types.PrimitiveSize(a.Type))})
+	for _, n := range stats.Heap.Nodes {
+		if n.Kind != heap.Static {
+			all = append(all, obj{n.ID, n.Size})
+		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].id < all[j].id })
 	exact := 0
@@ -152,12 +149,13 @@ func TestAndroidDump(t *testing.T) {
 	if stats.GCRootCount != 3 || len(stats.GCRoots) != 1 {
 		t.Errorf("roots = %d records / %v, want 3 records for one object", stats.GCRootCount, stats.GCRoots)
 	}
-	o := stats.Objects[holder]
+	h := stats.Heap
+	o := h.Find(holder)
 	if o == nil || o.Size != 16 { // klass 4 + monitor 4 + data 4, aligned
 		t.Fatalf("holder = %+v, want size 16", o)
 	}
-	if len(o.References) != 1 || o.References[0].TargetId != data || o.References[0].RefType != "data" {
-		t.Errorf("holder references = %+v, want .data -> 0x%x", o.References, data)
+	if o.Edges != 1 || h.Targets[o.First] != data || heap.Label(h.Labels, h.EdgeLabels[o.First]) != "data" {
+		t.Errorf("holder = %+v, want one reference, .data -> 0x%x", o, data)
 	}
 }
 
@@ -183,7 +181,7 @@ func TestTruncatedDumpIsPartialAndSaysSo(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if n := len(stats.Objects); n < 10 || n >= 20 {
+			if n := len(stats.Heap.Nodes); n < 10 || n >= 20 {
 				t.Errorf("%d objects, want the readable ones (10..19)", n)
 			}
 			if len(stats.Warnings) != 1 {
@@ -205,8 +203,8 @@ func TestDamagedSegmentIsContained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stats.Objects) != 12 {
-		t.Errorf("%d objects, want 12", len(stats.Objects))
+	if len(stats.Heap.Nodes) != 12 {
+		t.Errorf("%d objects, want 12", len(stats.Heap.Nodes))
 	}
 	if len(stats.Warnings) != 1 {
 		t.Errorf("warnings = %q, want one", stats.Warnings)
@@ -222,8 +220,8 @@ func TestGzipDump(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stats.Objects) != 10 || len(stats.Warnings) != 0 {
-		t.Errorf("%d objects, warnings %q", len(stats.Objects), stats.Warnings)
+	if len(stats.Heap.Nodes) != 10 || len(stats.Warnings) != 0 {
+		t.Errorf("%d objects, warnings %q", len(stats.Heap.Nodes), stats.Warnings)
 	}
 	if got := stats.CreationTime.UnixMilli(); got != hproftest.Timestamp {
 		t.Errorf("creation time = %d, want %d", got, int64(hproftest.Timestamp))

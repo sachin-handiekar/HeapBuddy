@@ -22,19 +22,6 @@ type Reference struct {
 	RefType  string
 }
 
-// Object is a heap object node: its identity, class, shallow size, and outgoing
-// references. It is built by the parser and read by the analysis layer; both
-// share this single definition so the (large) object graph is held once and
-// referenced by pointer, never copied between layers.
-type Object struct {
-	ObjectId   uint64
-	ClassId    uint64
-	Size       int64
-	References []Reference
-	Length     int32 // element count, for object arrays
-	IsThread   bool
-}
-
 // ThreadInfo describes one live thread and the memory only it keeps alive.
 type ThreadInfo struct {
 	ThreadId     uint64

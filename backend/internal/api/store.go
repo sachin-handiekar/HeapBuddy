@@ -28,8 +28,9 @@ type Bundle struct {
 	Wasted *WastedDetail
 
 	// Inputs retained so the interactive views can be built on demand.
-	dumpPath  string              // the analyzed dump, kept until eviction (see cleanup)
-	cleanup   func()              // removes dumpPath if the store owns it; nil otherwise
+	dumpPath  string // the analyzed dump, kept until eviction (see cleanup)
+	cleanup   func() // removes dumpPath if the store owns it; nil otherwise
+	tempDir   string
 	graphPath string              // serialized graph cache (see SetGraphFile); "" = none
 	debug     bool                // parser debug flag for lazy re-parses
 	totalHeap int64               // heap size, for dominator percentages
@@ -90,11 +91,9 @@ func WithMaxSize(n int) StoreOption {
 	return func(s *Store) { s.maxSize = n }
 }
 
-// DefaultMaxReports caps retained reports by default. Each report keeps the whole
-// object graph (and dominator tree) alive — potentially gigabytes for a large
-// dump — so this is deliberately small: the bound on retained memory is roughly
-// this count times the per-dump graph size. Raise it with WithMaxSize if you have
-// the RAM and analyze many dumps in a session.
+// DefaultMaxReports caps retained reports by default. Each report keeps its dump
+// and graph cache on disk — potentially many gigabytes — so this is deliberately
+// small. Raise it with WithMaxSize if you have the space.
 const DefaultMaxReports = 8
 
 // DefaultMaxAge is how long a report is retained after creation.
@@ -142,6 +141,16 @@ func (s *Store) Get(id string) (*Bundle, bool) {
 		return nil, false
 	}
 	return b, true
+}
+
+// Close drops every report and deletes its files, for server shutdown.
+func (s *Store) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, b := range s.reports {
+		delete(s.reports, id)
+		b.close()
+	}
 }
 
 func (s *Store) expiredLocked(b *Bundle) bool {

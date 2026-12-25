@@ -27,7 +27,7 @@ func TestGraphCacheMatchesReparse(t *testing.T) {
 	defer os.RemoveAll(dir)
 	graphPath := filepath.Join(dir, "sample.hbgraph")
 
-	_, _, cacheErr, err := AnalyzeFileCachingGraph(dump, graphPath, false)
+	_, _, cacheErr, err := AnalyzeFileCachingGraph(dump, graphPath, Options{})
 	if err != nil {
 		t.Fatalf("AnalyzeFileCachingGraph: %v", err)
 	}
@@ -38,7 +38,7 @@ func TestGraphCacheMatchesReparse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadGraphFile: %v", err)
 	}
-	reparsed, err := LoadGraph(dump, false)
+	reparsed, err := LoadGraph(dump, Options{})
 	if err != nil {
 		t.Fatalf("LoadGraph: %v", err)
 	}

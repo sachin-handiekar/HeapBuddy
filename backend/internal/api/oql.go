@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,8 @@ var oqlFields = map[string]bool{
 // A parse or validation problem returns an error whose message is shown to the
 // user; an empty match set is a normal (empty) result, not an error.
 func RunOQL(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, query string) (OqlResult, error) {
+	defer runtime.KeepAlive(dt) // see analysis.ReferenceGraph
+	defer runtime.KeepAlive(g)
 	start := time.Now()
 	q, err := parseOQL(query)
 	if err != nil {

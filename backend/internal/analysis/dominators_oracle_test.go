@@ -4,6 +4,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -13,8 +14,8 @@ func TestRetainedSizeMatchesDefinition(t *testing.T) {
 	for seed := int64(0); seed < 300; seed++ {
 		rng := rand.New(rand.NewSource(seed))
 		n := 2 + rng.Intn(30)
-		h := &HeapData{
-			Objects: map[uint64]*Object{},
+		h := &hproftest.Heap{
+			Objects: map[uint64]*hproftest.HeapObject{},
 			GCRoots: map[uint64]string{},
 			Classes: map[uint64]types.ClassInfo{100: {ClassName: "N"}},
 		}
@@ -52,7 +53,7 @@ func TestRetainedSizeMatchesDefinition(t *testing.T) {
 			return total
 		}
 
-		dt := NewDominatorTree(NewReferenceGraph(h), 1)
+		dt := NewDominatorTree(NewReferenceGraph(h.Build()), 1)
 		all := reachable(0)
 		for i := uint64(1); i <= uint64(n); i++ {
 			if got, want := dt.Retained(i), all-reachable(i); got != want {

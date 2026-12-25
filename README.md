@@ -173,6 +173,7 @@ failure makes it CI-safe.
 | `--analyze-threads` | `false` | List threads by retained size |
 | `--analyze-collections` | `false` | List the collections wasting the most memory |
 | `--max-chain` | `25` | Max reference-chain length shown for leak suspects |
+| `--temp-dir` | OS temp dir | Where the working files of large dumps go (env `HEAPBUDDY_TEMP_DIR`); see [Large dumps](#large-dumps) |
 | `--debug` | `false` | Verbose parser/diagnostic logging |
 
 ### Run the web server
@@ -190,7 +191,7 @@ secrets — only do so inside a trusted network.
 |------|-----|---------|-------------|
 | `--addr` | `HEAPBUDDY_ADDR` | `127.0.0.1:8080` | Address to listen on (`host:port`) |
 | `--max-upload` | `HEAPBUDDY_MAX_UPLOAD` | `8589934592` | Max upload size in bytes (8 GiB) |
-| `--temp-dir` | `HEAPBUDDY_TEMP_DIR` | OS temp dir | Where dumps are spooled (use a tmpfs/encrypted volume for sensitive dumps) |
+| `--temp-dir` | `HEAPBUDDY_TEMP_DIR` | OS temp dir | Where uploads and working files go. Use an encrypted disk for sensitive dumps; a tmpfs works too, but then large dumps need RAM for all of it (see [Large dumps](#large-dumps)) |
 | `--allow-local-sources` | `HEAPBUDDY_ALLOW_LOCAL_SOURCES` | `false` | Allow the `path`/`url` analyze inputs (server-side file read / SSRF) |
 | `--max-concurrent` | `HEAPBUDDY_MAX_CONCURRENT` | `2` | Max dumps analyzed at once (excess gets 429) |
 | `--mem-limit` | `HEAPBUDDY_MEM_LIMIT` | `0` (unset) | Soft memory limit in bytes; the Go runtime GCs harder as usage nears it. Also honors `GOMEMLIMIT` |
@@ -204,11 +205,9 @@ any left by a crashed run are swept on the next start.
 
 #### Advanced analysis (Dominator Tree & OQL)
 
-By default HeapBuddy does a **fast, JXRay-style pass**: summary, class histogram,
-"where memory goes", and the waste/top-issues report — all from per-class
-aggregates, holding almost nothing in memory once the report is built. The
-**Dominator Tree** and **OQL** views are **off by default** because they build the
-full dominator tree over the heap (the heaviest computation) on demand.
+A finished report holds almost nothing in memory. The **Dominator Tree** and
+**OQL** views are **off by default** because opening them computes the dominator
+tree again and keeps it for as long as the report is open.
 
 Enable them when you want true retained-size navigation and queries:
 
@@ -220,7 +219,7 @@ HEAPBUDDY_ENABLE_ADVANCED_ANALYSIS=1 heapbuddy serve
 
 When disabled, the report's `features` flags mark those views unavailable (the UI
 hides the tabs) and their endpoints return `404`. The Object Inspector and leak
-views stay available either way — they don't need the dominator tree.
+views stay available either way.
 
 ### Docker
 
@@ -376,6 +375,8 @@ HeapBuddy/
 │   ├── cmd/                          # Cobra commands: root, analyze, serve
 │   ├── internal/
 │   │   ├── parser/                   # HPROF binary parser (+ hardening)
+│   │   ├── heap/                     # compact tables a dump is parsed into
+│   │   ├── offheap/                  # arrays in memory-mapped temp files
 │   │   ├── analysis/
 │   │   │   ├── analyzer.go           # string/collection/thread analysis
 │   │   │   ├── full_analysis.go      # combined report + recommendations
@@ -425,6 +426,24 @@ addresses, so a wrong layout would make neighbouring objects overlap. The CLI
 says whether the layout was verified or assumed. A truncated or damaged dump
 still produces a report, marked as possibly incomplete.
 
+## Large dumps
+
+HeapBuddy does not need RAM in proportion to the dump. Its tables are kept in
+memory-mapped temporary files once they are large, so the operating system can
+page them out. A synthetic 10 GB dump with 160 million objects took 6 minutes and
+130 MB of private memory on a 16 GB laptop; the rest of the RAM served as disk
+cache, which is what determines the speed.
+
+- **Disk:** allow about 2.5 times the size of the (uncompressed) dump in the temp
+  directory, on a fast local disk. If it fills up, the analysis stops with an
+  error.
+- **Temp directory:** set it with `--temp-dir` or `HEAPBUDDY_TEMP_DIR`. The files
+  hold heap contents; they are readable only by their owner and, except on
+  Windows, are unlinked as soon as they are in use.
+- **Containers:** mount a real volume for the temp directory. A tmpfs counts
+  toward the container's memory limit.
+- **Uploads:** `--max-upload` defaults to 8 GiB. The CLI has no limit.
+
 ## Known limitations
 
 - `java.lang.Class` objects themselves are not counted, and references from
@@ -439,10 +458,9 @@ still produces a report, marked as possibly incomplete.
   so a shared `/report/{id}` link is valid only while that server is running. The
   analyzed dump file is retained on disk for the report's lifetime so the
   interactive views can be built on demand, and removed when the report is evicted.
-- The headline report holds almost nothing once built, but parsing a dump still
-  materializes the object graph transiently, so **peak** memory during analysis
-  scales with the dump. Opening the Dominator Tree / Object Inspector / OQL on a
-  large dump re-parses it to build the graph on demand (cached afterward).
+- A dump may have at most 2 billion objects. The lists of duplicate strings,
+  duplicate arrays and wasteful collections name the 10,000 worst entries each;
+  counts and totals always cover the whole heap.
 
 ---
 

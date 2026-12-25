@@ -5,13 +5,14 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
 // MemoryAnalyzer provides methods for analyzing heap dump data
 type MemoryAnalyzer struct {
-	heap       *HeapData
-	refGraph   *ReferenceGraph // lazily built reverse-reference index (see graph)
+	heap       *heap.Heap      // only its small tables, once refGraph is built
+	refGraph   *ReferenceGraph // lazily built (see graph)
 	dominators *DominatorTree  // lazily built
 }
 
@@ -23,57 +24,18 @@ func (a *MemoryAnalyzer) graph() *ReferenceGraph {
 	return a.refGraph
 }
 
-// Object is a heap object node. It aliases types.Object so the parser and the
-// analysis layer share one representation and the object graph is referenced by
-// pointer rather than copied between layers.
-type Object = types.Object
+// NewAnalyzer creates an analyzer, which takes over h. Its methods panic with an
+// *offheap.Error if temporary storage runs out.
+func NewAnalyzer(h *heap.Heap) *MemoryAnalyzer { return &MemoryAnalyzer{heap: h} }
 
-// HeapData contains the parsed heap information. The object maps hold pointers
-// shared directly with the parser's output (no per-object copy); the parser
-// produced them and nothing mutates them after analysis begins.
-type HeapData struct {
-	Objects map[uint64]*Object
-	// ArrayObjects holds object-array nodes (arrayId -> node with array->element
-	// edges). Separate from Objects so only the reference graph sees them; the
-	// class histogram and heap totals are computed from Objects alone.
-	ArrayObjects map[uint64]*Object
-	// GCRoots maps a GC-root object id to its root-type label, used to anchor
-	// retention chains at real roots.
-	GCRoots map[uint64]string
-	// StaticHolders are synthetic class nodes (class id -> node with edges to its
-	// static object fields). Like ArrayObjects, only the reference graph sees
-	// them; they carry size 0 so heap totals are unaffected.
-	StaticHolders map[uint64]*Object
-	Strings       map[uint64]string
-	Classes       map[uint64]types.ClassInfo
-	References    []types.Reference
-
-	// PrimArrays lists every primitive array; StringBacking maps a String to its
-	// backing one; CollectionSizes holds java.util collections' element counts;
-	// ThreadRoots lists live threads; Layout is what shallow sizes assume.
-	PrimArrays      []types.PrimitiveArray
-	StringBacking   map[uint64]uint64
-	CollectionSizes map[uint64]int64
-	ThreadRoots     []uint64
-	Layout          types.HeapLayout
-
-	// Primitive-array waste summary, carried from the parser (computed while
-	// reading array element bytes).
-	SparseArrayCount  int64
-	SparseArrayBytes  int64
-	HumongousCount    int64
-	HumongousBytes    int64
-	LargestArrayBytes int64
-}
-
-func (h *HeapData) primArraySize(a types.PrimitiveArray) int64 {
-	return h.Layout.OrDefault().ArraySize(int64(a.Length), types.PrimitiveSize(a.Type))
-}
-
-// NewAnalyzer creates a new memory analyzer
-func NewAnalyzer(heap *HeapData) *MemoryAnalyzer {
-	return &MemoryAnalyzer{
-		heap: heap,
+// Close releases the heap, graph and dominator tree.
+func (a *MemoryAnalyzer) Close() {
+	a.heap.Release()
+	if a.refGraph != nil {
+		a.refGraph.Close()
+	}
+	if a.dominators != nil {
+		a.dominators.Close()
 	}
 }
 
@@ -91,16 +53,16 @@ func (a *MemoryAnalyzer) Dominators() *DominatorTree {
 // AnalyzeThreads lists the live threads by the memory only they keep alive.
 func (a *MemoryAnalyzer) AnalyzeThreads() []types.ThreadInfo {
 	dt := a.Dominators()
-	out := make([]types.ThreadInfo, 0, len(a.heap.ThreadRoots))
-	for _, id := range a.heap.ThreadRoots {
-		obj, ok := a.heap.Objects[id]
-		if !ok {
+	g := a.graph()
+	out := make([]types.ThreadInfo, 0, len(a.heap.Threads))
+	for _, id := range a.heap.Threads {
+		if _, _, ok := g.Node(id); !ok {
 			continue
 		}
 		info := types.ThreadInfo{ThreadId: id, ClassName: dt.ClassName(id), RetainedSize: dt.Retained(id)}
-		for _, ref := range obj.References {
+		for _, ref := range g.Outgoing(id) {
 			if ref.RefType == "name" {
-				info.ThreadName = a.heap.Strings[ref.TargetId]
+				info.ThreadName, _ = g.StringValue(ref.TargetId)
 			}
 		}
 		out = append(out, info)

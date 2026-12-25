@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -23,6 +24,8 @@ const (
 // otherwise the class's largest instance is used. Returns false if neither
 // resolves to a known object.
 func BuildInspectorData(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, className, hash string) (InspectorData, bool) {
+	defer runtime.KeepAlive(dt) // see analysis.ReferenceGraph
+	defer runtime.KeepAlive(g)
 	if g == nil {
 		return InspectorData{}, false
 	}
@@ -64,6 +67,8 @@ func BuildInspectorData(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, 
 // identified by parentID (a 0x… hex id), for lazy tree expansion. Returns false
 // for an unknown id or an invalid direction.
 func BuildRefChildren(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, parentID, direction string) ([]InspectorRefNode, bool) {
+	defer runtime.KeepAlive(dt) // see analysis.ReferenceGraph
+	defer runtime.KeepAlive(g)
 	if g == nil {
 		return nil, false
 	}

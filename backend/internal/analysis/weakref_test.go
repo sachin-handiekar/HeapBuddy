@@ -3,6 +3,7 @@ package analysis
 import (
 	"testing"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -28,8 +29,8 @@ func weakFixture() *ReferenceGraph {
 	ref := func(src, dst uint64, field string) types.Reference {
 		return types.Reference{SourceId: src, TargetId: dst, RefType: field}
 	}
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			hID: {ObjectId: hID, ClassId: clsHolder, Size: 10, References: []types.Reference{
 				ref(hID, entryID, "cacheEntry"), ref(hID, yID, "strongY"),
 			}},
@@ -59,7 +60,7 @@ func weakFixture() *ReferenceGraph {
 			clsImposter: {ClassName: "app/Imposter"},
 		},
 	}
-	return NewReferenceGraph(h)
+	return NewReferenceGraph(h.Build())
 }
 
 // The dominator tree must not attribute weakly-held objects to their Reference
@@ -144,7 +145,7 @@ func TestWeakEdgesStillVisibleInEdgeLists(t *testing.T) {
 // referenceKind must classify through arbitrary subclass depth and resist
 // cyclic superclass chains in corrupt dumps.
 func TestReferenceKindClassification(t *testing.T) {
-	classes := map[uint64]types.ClassInfo{
+	classes := map[uint64]*types.ClassInfo{
 		1: {ClassName: "java/lang/ref/Reference"},
 		2: {ClassName: "java/lang/ref/SoftReference", SuperClassId: 1},
 		3: {ClassName: "java/lang/ref/WeakReference", SuperClassId: 1},

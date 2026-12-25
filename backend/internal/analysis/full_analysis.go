@@ -164,7 +164,11 @@ func (a *MemoryAnalyzer) AnalyzeObjectHeaders() *types.ObjectHeaderReport {
 		}
 	}
 	sort.Slice(rep.Entries, func(i, j int) bool {
-		return rep.Entries[i].OverheadBytes > rep.Entries[j].OverheadBytes
+		x, y := &rep.Entries[i], &rep.Entries[j]
+		if x.OverheadBytes != y.OverheadBytes {
+			return x.OverheadBytes > y.OverheadBytes
+		}
+		return x.ClassName < y.ClassName
 	})
 	if len(rep.Entries) > 12 {
 		rep.Entries = rep.Entries[:12]
@@ -174,8 +178,7 @@ func (a *MemoryAnalyzer) AnalyzeObjectHeaders() *types.ObjectHeaderReport {
 
 // totalHeapSize returns total shallow bytes across the whole heap: instances
 // plus object arrays plus primitive arrays. It sums per-class
-// (InstanceSize + ArrayBytes); iterating only a.heap.Objects would undercount,
-// since that map holds instances and excludes primitive arrays entirely.
+// (InstanceSize + ArrayBytes); the per-class totals are kept by the parser.
 func (a *MemoryAnalyzer) totalHeapSize() int64 {
 	var total int64
 	for _, ci := range a.heap.Classes {
@@ -190,8 +193,7 @@ func (a *MemoryAnalyzer) AnalyzeMemoryByClass() *types.MemoryByClassReport {
 
 	// Aggregate per class straight from class stats so the breakdown includes
 	// instances (InstanceSize), object arrays AND primitive arrays (ArrayBytes) —
-	// iterating a.heap.Objects would miss arrays and make the percentages a share
-	// of instance memory rather than the whole heap.
+	// all of which are part of the percentages' base.
 	entries := make([]types.ClassMemoryEntry, 0, len(a.heap.Classes))
 	for _, ci := range a.heap.Classes {
 		shallow := ci.InstanceSize + ci.ArrayBytes
@@ -220,7 +222,10 @@ func (a *MemoryAnalyzer) AnalyzeMemoryByClass() *types.MemoryByClassReport {
 
 	// Sort by shallow bytes descending
 	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].ShallowBytes > entries[j].ShallowBytes
+		if entries[i].ShallowBytes != entries[j].ShallowBytes {
+			return entries[i].ShallowBytes > entries[j].ShallowBytes
+		}
+		return entries[i].ClassName < entries[j].ClassName
 	})
 
 	return &types.MemoryByClassReport{
@@ -388,44 +393,23 @@ func (a *MemoryAnalyzer) AnalyzeBoxedNumbers() *types.BoxedNumberReport {
 		"java.lang.Boolean":   1,
 	}
 
-	// Build classId -> (className, primitiveSize) mapping
-	type boxedInfo struct {
-		className     string
-		primitiveSize int64
-	}
-	boxedClassIds := make(map[uint64]boxedInfo)
-	for cid, ci := range a.heap.Classes {
-		if primSize, ok := boxedTypes[ci.ClassName]; ok {
-			// Normalize class name for display
-			displayName := ci.ClassName
-			displayName = strings.ReplaceAll(displayName, "/", ".")
-			boxedClassIds[cid] = boxedInfo{displayName, primSize}
-		}
-	}
-
-	// Count objects per boxed type
-	typeCounts := make(map[string]*types.BoxedNumberEntry)
-	for _, obj := range a.heap.Objects {
-		info, isBoxed := boxedClassIds[obj.ClassId]
-		if !isBoxed {
+	byType := make(map[string]*types.BoxedNumberEntry)
+	for _, ci := range a.heap.Classes {
+		primSize, ok := boxedTypes[ci.ClassName]
+		if !ok || ci.InstanceCount == 0 {
 			continue
 		}
-
-		report.TotalCount++
-		report.TotalBytes += obj.Size
-
-		entry, exists := typeCounts[info.className]
-		if !exists {
-			entry = &types.BoxedNumberEntry{
-				ClassName: info.className,
-			}
-			typeCounts[info.className] = entry
+		name := normalizeName(ci.ClassName)
+		if byType[name] == nil {
+			byType[name] = &types.BoxedNumberEntry{ClassName: name}
 		}
-		entry.Count++
-		entry.Bytes += obj.Size
-
+		n := int(ci.InstanceCount)
+		byType[name].Count += n
+		byType[name].Bytes += ci.InstanceSize
+		report.TotalCount += n
+		report.TotalBytes += ci.InstanceSize
 		// Waste = object size - primitive size (the overhead of boxing)
-		report.WastedBytes += obj.Size - info.primitiveSize
+		report.WastedBytes += ci.InstanceSize - int64(n)*primSize
 	}
 
 	if totalHeap > 0 {
@@ -433,11 +417,15 @@ func (a *MemoryAnalyzer) AnalyzeBoxedNumbers() *types.BoxedNumberReport {
 	}
 
 	// Collect and sort by byte count descending
-	for _, entry := range typeCounts {
+	for _, entry := range byType {
 		report.ByType = append(report.ByType, *entry)
 	}
 	sort.Slice(report.ByType, func(i, j int) bool {
-		return report.ByType[i].Bytes > report.ByType[j].Bytes
+		x, y := &report.ByType[i], &report.ByType[j]
+		if x.Bytes != y.Bytes {
+			return x.Bytes > y.Bytes
+		}
+		return x.ClassName < y.ClassName
 	})
 
 	return report

@@ -7,8 +7,9 @@ import (
 	"hash/maphash"
 	"os"
 	"time"
-	"unicode/utf16"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
+	"github.com/sachin-handiekar/HeapBuddy/internal/offheap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -104,53 +105,31 @@ const (
 )
 
 type HeapStats struct {
-	ObjectCount     int64
-	InstanceBytes   int64
-	ArrayBytes      int64
-	TotalBytes      int64
-	StringCount     int64 // HPROF UTF8 string table records (internal)
-	StringBytes     int64 // Bytes from HPROF UTF8 string table
-	JavaStringCount int64 // Actual java.lang.String instances on the heap
-	JavaStringBytes int64 // Bytes from java.lang.String instances
-	ArrayCount      int64
-	ClassCount      int64
-	// Primitive-array waste, accumulated while reading element bytes.
-	SparseArrayCount  int64 // primitive arrays that are >=90% zero bytes
-	SparseArrayBytes  int64 // total shallow bytes of those sparse arrays
-	HumongousCount    int64 // arrays >= humongousArrayBytes
-	HumongousBytes    int64 // total bytes of those humongous arrays
-	LargestArrayBytes int64 // single largest primitive array
-	ClassNameMap      map[uint64]string
-	StringMap         map[uint64]string // HPROF UTF8 table (class/field names)
-	StringValues      map[uint64]string // java.lang.String object id -> decoded value
-	SystemProps       map[string]string
-	Objects           map[uint64]*types.Object
-	Classes           map[uint64]*types.ClassInfo
-	ClassLoaderCount  int
-	Is64Bit           bool
-	CreationTime      time.Time
-	HeapSummary       *HeapSummary
-	GCRootCount       int
+	ObjectCount      int64
+	InstanceBytes    int64
+	ArrayBytes       int64
+	TotalBytes       int64
+	StringCount      int64 // HPROF UTF8 string table records (internal)
+	StringBytes      int64 // Bytes from HPROF UTF8 string table
+	JavaStringCount  int64 // Actual java.lang.String instances on the heap
+	JavaStringBytes  int64 // Bytes from java.lang.String instances
+	ArrayCount       int64
+	ClassCount       int64
+	ClassNameMap     map[uint64]string
+	StringMap        map[uint64]string // HPROF UTF8 table (class/field names)
+	SystemProps      map[string]string
+	Classes          map[uint64]*types.ClassInfo
+	ClassLoaderCount int
+	Is64Bit          bool
+	CreationTime     time.Time
+	HeapSummary      *HeapSummary
+	GCRootCount      int
 	// GCRoots maps a GC-root object id to a human-readable root-type label
 	// ("thread", "JNI global", "Java frame", …), used to anchor retention chains
 	// at real roots.
 	GCRoots map[uint64]string
-	// StaticHolders models each class as a reference-graph node (keyed by class
-	// id, which is itself an object id) whose edges are the class's static
-	// object-typed fields. This lets retention chains reach objects held only
-	// through static fields. Size is 0 so heap totals are unaffected.
-	StaticHolders map[uint64]*types.Object
-	// ObjectArrays holds object-array (Object[]) records as reference-graph nodes
-	// (arrayId -> node with array->element edges). Kept separate from Objects so
-	// the class histogram, object counts, and heap totals are unchanged; only the
-	// reference graph consumes it, to let retention chains traverse collections.
-	ObjectArrays map[uint64]*types.Object
-	// PrimArrays lists every primitive array (byte[], int[], …).
-	PrimArrays []types.PrimitiveArray
-	// StringBacking maps a java.lang.String to its backing char[]/byte[].
-	StringBacking map[uint64]uint64
-	// CollectionSizes holds the element-count field of java.util collections.
-	CollectionSizes map[uint64]int64
+	// Heap holds the objects themselves.
+	Heap *heap.Heap
 	// ThreadRoots lists the live threads' java.lang.Thread objects.
 	ThreadRoots []uint64
 	// Layout is the object layout shallow sizes were computed with.
@@ -175,29 +154,26 @@ type HProfParser struct {
 	debug          bool
 
 	// Parse-time scratch state, released once parsing completes.
-	classFields   map[uint64][]hprofField // class id -> its own (declared) instance fields, in dump order
-	shapes        map[uint64]*classShape  // class id -> flattened fields, once the whole hierarchy is known
-	pending       []pendingInstance       // instances that preceded their class dump
-	arrayPayloads map[uint64]arrayPayload // byte[]/char[] object id -> raw element bytes
-	stringCoder   map[uint64]int8         // String object id -> coder (0=LATIN1, 1=UTF16)
-	layouts       layoutProbe
-	hashSeed      maphash.Seed
+	classFields map[uint64][]hprofField // class id -> its own (declared) instance fields, in dump order
+	shapes      map[uint64]*classShape  // class id -> flattened fields, once the whole hierarchy is known
+	lastClass   uint64                  // the class last looked up in shapes,
+	lastShape   *classShape             // and its shape
+	pending     []pendingInstance       // instances that preceded their class dump
+	heap        *heap.Builder
+	layouts     layoutProbe
+	hashSeed    maphash.Seed
 
 	// scratch is a reusable buffer for streaming large payloads.
 	scratch []byte
+
+	tempDir     string // where large tables are kept; "" is the OS default
+	offHeapFrom int64  // size from which a table is kept there
 }
 
 // hprofField describes a single declared instance field of a class.
 type hprofField struct {
 	Name string
 	Type HProfValueType
-}
-
-// arrayPayload holds the raw bytes of a primitive array we may need to decode
-// (byte[] and char[] are the possible backing stores of a java.lang.String).
-type arrayPayload struct {
-	elemType HProfValueType
-	data     []byte
 }
 
 // maxStringBackingBytes caps the size of byte[]/char[] payloads retained for
@@ -250,7 +226,8 @@ func NewParser(filename string) (*HProfParser, error) {
 		identifierSize: 8, // Default to 8, will be updated from header
 		stats:          &HeapStats{},
 		hashSeed:       maphash.MakeSeed(),
-		scratch:        make([]byte, 32*1024),
+		scratch:        make([]byte, 64*1024),
+		offHeapFrom:    offheap.DefaultThreshold,
 	}, nil
 }
 
@@ -286,17 +263,18 @@ var zeroByte = []byte{0}
 // and large single arrays are flagged humongous.
 // It reports whether the array was sparse.
 func (p *HProfParser) recordArrayWaste(size, zeroBytes int64) (sparse bool) {
+	h := p.heap.Heap()
 	if size >= sparseArrayMinBytes && zeroBytes*sparseZeroDenom >= size*sparseZeroNumer {
 		sparse = true
-		p.stats.SparseArrayCount++
-		p.stats.SparseArrayBytes += size
+		h.SparseArrayCount++
+		h.SparseArrayBytes += size
 	}
 	if size >= humongousArrayBytes {
-		p.stats.HumongousCount++
-		p.stats.HumongousBytes += size
+		h.HumongousCount++
+		h.HumongousBytes += size
 	}
-	if size > p.stats.LargestArrayBytes {
-		p.stats.LargestArrayBytes = size
+	if size > h.LargestArrayBytes {
+		h.LargestArrayBytes = size
 	}
 	return sparse
 }
@@ -304,6 +282,14 @@ func (p *HProfParser) recordArrayWaste(size, zeroBytes int64) (sparse bool) {
 func (p *HProfParser) SetDebug(debug bool) {
 	p.debug = debug
 }
+
+// SetTempDir sets the directory for the temporary files that hold the tables of a
+// large dump. They need up to about 2.5 times the size of the dump.
+func (p *HProfParser) SetTempDir(dir string) { p.tempDir = dir }
+
+// SetOffHeapFrom sets the size in bytes from which a table is kept in a temporary
+// file instead of on the Go heap.
+func (p *HProfParser) SetOffHeapFrom(size int64) { p.offHeapFrom = size }
 
 func (p *HProfParser) Close() error {
 	if p.file != nil {
@@ -351,66 +337,4 @@ func readIDFromBytes(b []byte, idSize int) uint64 {
 	default:
 		return 0
 	}
-}
-
-// resolveStringValues decodes the value of every java.lang.String instance
-// from its backing array and populates stats.StringValues. Parse-time scratch
-// buffers are released afterwards to reclaim memory before analysis.
-func (p *HProfParser) resolveStringValues() {
-	for objID, arrID := range p.stats.StringBacking {
-		payload, ok := p.arrayPayloads[arrID]
-		if !ok {
-			continue // backing array was too large to retain, or absent
-		}
-		coder, ok := p.stringCoder[objID]
-		if !ok {
-			coder = -1
-		}
-		p.stats.StringValues[objID] = decodeStringBytes(payload, coder)
-	}
-
-	// Release scratch state — it is large and no longer needed.
-	p.arrayPayloads = nil
-	p.classFields = nil
-	p.shapes = nil
-	p.stringCoder = nil
-}
-
-// decodeStringBytes turns a String's backing array into a Go string.
-//
-//   - char[] (pre-JDK 9): UTF-16, big-endian (the HPROF writer emits char
-//     elements big-endian).
-//   - byte[] (JDK 9+ compact strings): coder 0 = LATIN1 (one byte per char),
-//     coder 1 = UTF-16. The byte order of UTF-16 byte[] is architecture
-//     dependent and not recorded in the dump; little-endian (x86/ARM, the
-//     overwhelming majority of dumps) is assumed.
-func decodeStringBytes(payload arrayPayload, coder int8) string {
-	b := payload.data
-	if payload.elemType == HProfValueType_CHAR {
-		return decodeUTF16(b, true)
-	}
-	// byte[] backing store
-	if coder == 1 {
-		return decodeUTF16(b, false)
-	}
-	// LATIN1: each byte is a code point in U+0000..U+00FF.
-	runes := make([]rune, len(b))
-	for i, c := range b {
-		runes[i] = rune(c)
-	}
-	return string(runes)
-}
-
-// decodeUTF16 decodes 2-byte UTF-16 code units (bigEndian selects byte order).
-func decodeUTF16(b []byte, bigEndian bool) string {
-	n := len(b) / 2
-	units := make([]uint16, n)
-	for i := 0; i < n; i++ {
-		if bigEndian {
-			units[i] = uint16(b[2*i])<<8 | uint16(b[2*i+1])
-		} else {
-			units[i] = uint16(b[2*i+1])<<8 | uint16(b[2*i])
-		}
-	}
-	return string(utf16.Decode(units))
 }

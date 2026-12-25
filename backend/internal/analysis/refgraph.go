@@ -1,9 +1,13 @@
 package analysis
 
 import (
+	"errors"
+	"math"
 	"sort"
 	"strings"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
+	"github.com/sachin-handiekar/HeapBuddy/internal/offheap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -13,14 +17,6 @@ import (
 const (
 	defaultMaxChainDepth = 25
 	defaultMaxChainNodes = 50000
-)
-
-// node kinds distinguish the node populations the graph spans.
-const (
-	kindInstance  uint8 = iota // a regular instance (in HeapData.Objects)
-	kindArray                  // an object array (in HeapData.ArrayObjects)
-	kindStatic                 // a synthetic static-field holder (class node)
-	kindPrimitive              // a primitive array (in HeapData.PrimArrays)
 )
 
 // Reference kinds classify classes descending from java.lang.ref.Reference.
@@ -40,44 +36,49 @@ const (
 // same name is used by the JVM and Android runtimes.
 const referentField = "referent"
 
-// ReferenceGraph is a compact, pointer-free index over a parsed heap, built once
-// and held for the report's lifetime. It deliberately does NOT retain
-// HeapData's object maps: at construction it copies what it needs into flat
-// slices (a CSR adjacency in both directions) and small per-class tables, so the
-// large object graph becomes collectable once the request that built it returns.
-//
-// The flat int32/int64/uint64 slices contain no pointers, so the GC scans them in
-// O(1) regardless of object count — the previous map[uint64]*Object plus
-// map[uint64][]Reference representation was both several times larger and a major
-// source of GC pause time on big dumps.
+// ReferenceGraph is a compact, pointer-free index over a parsed heap: a CSR
+// adjacency in both directions plus small per-class tables. Its arrays live off
+// the Go heap once they are large (see offheap), so the graph costs the garbage
+// collector nothing and can be larger than RAM.
 //
 // Nodes are densely indexed 0..n-1 in ascending object-id order; an id maps to its
 // index by binary search over ids. Edges come from instance-field references,
-// object-array element references, and static-field references — the union per id,
-// matching the previous map-based graph.
+// object-array element references, and static-field references.
+//
+// The arrays are unmapped when the graph is garbage collected. Code that uses a
+// graph for the last time must keep it alive until it returns
+// (runtime.KeepAlive): a slice of mapped memory doesn't.
 type ReferenceGraph struct {
 	// Dense node table, parallel arrays indexed by node index (sorted by id).
-	ids      []uint64 // node index -> object id (ascending)
-	classIdx []int32  // node index -> class-table index, -1 if class unknown
-	sizes    []int64  // node index -> shallow size
-	kinds    []uint8  // node index -> node kind (instance/array/static)
+	ids      []uint64    // node index -> object id (ascending)
+	classIdx []int32     // node index -> class-table index
+	sizes    []int64     // node index -> shallow size
+	kinds    []heap.Kind // node index -> node kind
 
-	// Outgoing edges in CSR form. All edges are kept with their raw (possibly
-	// non-node) target id so the inspector renders fields faithfully — e.g. an
-	// instance's reference to a java.lang.Class object, which may not be a node.
-	outOff    []int32  // node index -> [start,end) into outTarget/outLabel
-	outTarget []uint64 // raw target object id per outgoing edge
-	outLabel  []int32  // label-table index per outgoing edge
-	outWeak   []uint64 // bitset per outgoing edge: set = non-strong (referent) edge
+	// Outgoing edges in CSR form. All edges are kept, including those to objects
+	// that aren't nodes (such as a java.lang.Class without static fields), so the
+	// inspector renders fields faithfully. A target >= 0 is a node index; ^target
+	// is an index into extern, which holds the raw id.
+	outOff   []int64 // node index -> [start,end) into outNode/outLabel
+	outNode  []int32
+	outLabel []int32  // see heap.Label
+	outWeak  []uint64 // bitset per outgoing edge: set = non-strong (referent) edge
+	extern   []uint64
 
-	// Incoming edges in CSR form, holding only edges whose target IS a node (the
-	// only ones any caller looks up). Source is always a node, stored by index.
-	inOff   []int32  // node index -> [start,end) into inSrc/inLabel
+	// Incoming edges in CSR form.
+	inOff   []int64  // node index -> [start,end) into inSrc/inLabel
 	inSrc   []int32  // source node index per incoming edge
-	inLabel []int32  // label-table index per incoming edge
+	inLabel []int32  // see heap.Label
 	inWeak  []uint64 // bitset per incoming edge: set = non-strong (referent) edge
 
-	labels []string // interned edge labels (RefType), referenced by index
+	labels []string // field names
+
+	// Values of the java.lang.String nodes. Strings sharing a backing array share
+	// its content.
+	strNode []int32  // ascending node indices
+	strOff  []int64  // offset of the content in strBlob
+	strLen  []uint32 // its length in bytes, and in the top bits its heap.Encoding
+	strBlob []byte
 
 	// Small per-class tables (thousands of entries, not millions).
 	classIDs     []uint64          // class-table index -> class id
@@ -87,76 +88,93 @@ type ReferenceGraph struct {
 	byName       map[string]uint64 // dotted class name -> class id
 	largest      map[uint64]uint64 // class id -> object id of largest instance
 
-	roots   map[uint64]string // GC-root object id -> root-type label
-	strings map[uint64]string // java.lang.String object id -> decoded value
+	roots map[uint64]string // GC-root object id -> root-type label
 
-	// File-backed representation, set only by LoadGraphFile (graphfile.go).
-	// When the graph was loaded from a graph-cache file the maps above are nil
-	// and roots/strings are served by binary search over these mmap-backed
-	// sections — the potentially huge decoded String values never touch the
-	// Go heap.
+	// Used only while analyzing a dump; absent from the graph-cache file.
+	aux    []uint64 // see heap.Node.Aux
+	length []uint32 // array element count
+	flags  []uint8  // heap.Node.Flags | flagStringBacking
+	elems  []uint8  // element type of primitive arrays
+	strArr []int32  // per strNode: its backing array's node index, or -1
+
+	// File-backed GC roots, set (instead of roots) only by LoadGraphFile.
 	rootIDs      []uint64 // sorted GC-root ids
 	rootLabelIdx []int32  // per root, index into rootLabels
 	rootLabels   []string // interned root-type labels
-	strIDs       []uint64 // sorted java.lang.String object ids
-	strOff       []int64  // len(strIDs)+1 offsets into strBlob
-	strBlob      []byte   // concatenated decoded values (mmap-backed)
 	backing      *graphMapping
 
-	// classIdxByIDTmp is scratch shared between buildClasses and buildNodes,
-	// cleared once node class indices are resolved.
-	classIdxByIDTmp map[uint64]int32
+	arena *offheap.Arena // owns the arrays; nil for a cache file or tiny test graphs
 }
 
-// nodeRec is a transient record used only while building the node table.
-type nodeRec struct {
-	id      uint64
-	classID uint64
-	size    int64
-	kind    uint8
-}
+// flagStringBacking marks primitive arrays that back a String. It extends
+// heap.Node's flags.
+const flagStringBacking uint8 = 1 << 7
 
-// NewReferenceGraph builds the compact graph from h in a few linear passes, then
-// drops all references to h's object maps so they can be collected.
-func NewReferenceGraph(h *HeapData) *ReferenceGraph {
+const (
+	strLenBits = 30
+	strLenMask = 1<<strLenBits - 1
+)
+
+// NewReferenceGraph builds the graph from h in a few linear passes and releases
+// h's per-object tables. It panics with an *offheap.Error if storage runs out.
+func NewReferenceGraph(h *heap.Heap) *ReferenceGraph {
 	g := &ReferenceGraph{
 		instCount: make(map[uint64]int, len(h.Classes)),
 		byName:    make(map[string]uint64, len(h.Classes)),
 		largest:   make(map[uint64]uint64),
 		roots:     h.GCRoots,
-		strings:   h.Strings,
+		labels:    h.Labels,
+		arena:     h.Arena(),
 	}
+	done := false
+	defer func() {
+		h.Release()
+		if !done {
+			g.arena.Close()
+		}
+	}()
 	g.buildClasses(h)
 	g.buildNodes(h)
 	g.buildOutgoing(h)
+	g.buildStrings(h)
+	h.Release()
 	g.buildIncoming()
 	g.buildLargest()
+	done = true
 	return g
 }
 
-// buildClasses assembles the dense class table and the name/count lookups.
-func (g *ReferenceGraph) buildClasses(h *HeapData) {
-	classIdxByID := make(map[uint64]int32, len(h.Classes))
-	g.classIDs = make([]uint64, 0, len(h.Classes))
-	g.classNames = make([]string, 0, len(h.Classes))
-	for id, ci := range h.Classes {
-		classIdxByID[id] = int32(len(g.classIDs))
-		g.classIDs = append(g.classIDs, id)
-		g.classNames = append(g.classNames, normalizeName(ci.ClassName))
-		g.instCount[id] = int(ci.InstanceCount)
-		g.byName[normalizeName(ci.ClassName)] = id
+// Close releases the graph's arrays without waiting for the garbage collector.
+// Neither the graph nor a dominator tree built on it may be used afterwards.
+func (g *ReferenceGraph) Close() {
+	g.arena.Close()
+	if g.backing != nil {
+		g.backing.release()
 	}
+}
+
+// buildClasses assembles the dense class table and the name/count lookups.
+func (g *ReferenceGraph) buildClasses(h *heap.Heap) {
+	g.classIDs = h.ClassIDs
+	g.classNames = make([]string, len(g.classIDs))
 	g.classRefKind = make([]uint8, len(g.classIDs))
 	for i, id := range g.classIDs {
+		ci := h.Classes[id]
+		name := normalizeName(ci.ClassName)
+		g.classNames[i] = name
 		g.classRefKind[i] = referenceKind(h.Classes, id)
+		g.instCount[id] = int(ci.InstanceCount)
+		// Of same-named classes from different loaders, prefer the most used.
+		if prev, ok := g.byName[name]; !ok || g.instCount[id] > g.instCount[prev] {
+			g.byName[name] = id
+		}
 	}
-	g.classIdxByIDTmp = classIdxByID
 }
 
 // referenceKind classifies a class by walking its superclass chain, so any
 // descendant (ThreadLocalMap$Entry, Finalizer, framework cache entries, …)
 // inherits the kind of the java.lang.ref ancestor it descends from.
-func referenceKind(classes map[uint64]types.ClassInfo, id uint64) uint8 {
+func referenceKind(classes map[uint64]*types.ClassInfo, id uint64) uint8 {
 	for depth := 0; depth < 64; depth++ { // depth cap guards corrupt cycles
 		ci, ok := classes[id]
 		if !ok {
@@ -180,136 +198,260 @@ func referenceKind(classes map[uint64]types.ClassInfo, id uint64) uint8 {
 	return refKindNone
 }
 
-// buildNodes collects the instance/array/static-holder ids into one dense,
-// id-sorted table. On an id collision across populations (e.g. a class object
-// that is also dumped as an instance) the highest-priority kind wins for class
-// and size attribution: instance > array > static > primitive.
-func (g *ReferenceGraph) buildNodes(h *HeapData) {
-	recs := make([]nodeRec, 0, len(h.Objects)+len(h.ArrayObjects)+len(h.StaticHolders)+len(h.PrimArrays))
-	for _, o := range h.Objects {
-		recs = append(recs, nodeRec{o.ObjectId, o.ClassId, o.Size, kindInstance})
-	}
-	for _, o := range h.ArrayObjects {
-		recs = append(recs, nodeRec{o.ObjectId, o.ClassId, o.Size, kindArray})
-	}
-	for _, o := range h.StaticHolders {
-		recs = append(recs, nodeRec{o.ObjectId, o.ClassId, o.Size, kindStatic})
-	}
-	for _, a := range h.PrimArrays {
-		recs = append(recs, nodeRec{a.ID, types.PrimitiveArrayClassID(a.Type), h.primArraySize(a), kindPrimitive})
-	}
-	// Sort by id, then by kind so the winning (lowest-kind) record for each id
-	// sorts first and dedup keeps it.
-	sort.Slice(recs, func(i, j int) bool {
-		if recs[i].id != recs[j].id {
-			return recs[i].id < recs[j].id
-		}
-		return recs[i].kind < recs[j].kind
-	})
-
+// buildNodes fills the node table. If an id occurs in several populations, the
+// first node (they are sorted by kind) provides everything but the edges.
+func (g *ReferenceGraph) buildNodes(h *heap.Heap) {
 	n := 0
-	for i := range recs {
-		if i > 0 && recs[i].id == recs[i-1].id {
-			continue // duplicate id: keep the first (highest-priority) record
-		}
-		recs[n] = recs[i]
-		n++
-	}
-	recs = recs[:n]
-
-	g.ids = make([]uint64, n)
-	g.classIdx = make([]int32, n)
-	g.sizes = make([]int64, n)
-	g.kinds = make([]uint8, n)
-	for i, r := range recs {
-		g.ids[i] = r.id
-		g.sizes[i] = r.size
-		g.kinds[i] = r.kind
-		if ci, ok := g.classIdxByIDTmp[r.classID]; ok {
-			g.classIdx[i] = ci
-		} else {
-			g.classIdx[i] = -1
+	for i := range h.Nodes {
+		if i == 0 || h.Nodes[i].ID != h.Nodes[i-1].ID {
+			n++
 		}
 	}
-	g.classIdxByIDTmp = nil
+	g.ids = offheap.Alloc[uint64](g.arena, n)
+	g.classIdx = offheap.Alloc[int32](g.arena, n)
+	g.sizes = offheap.Alloc[int64](g.arena, n)
+	g.kinds = offheap.Alloc[heap.Kind](g.arena, n)
+	g.aux = offheap.Alloc[uint64](g.arena, n)
+	g.length = offheap.Alloc[uint32](g.arena, n)
+	g.flags = offheap.Alloc[uint8](g.arena, n)
+	g.elems = offheap.Alloc[uint8](g.arena, n)
+	g.outOff = offheap.Alloc[int64](g.arena, n+1)
+	i := -1
+	var edges int64
+	for k := range h.Nodes {
+		r := &h.Nodes[k]
+		if k == 0 || r.ID != h.Nodes[k-1].ID {
+			i++
+			g.ids[i] = r.ID
+			g.classIdx[i] = r.Class
+			g.sizes[i] = r.Size
+			g.kinds[i] = r.Kind
+			g.aux[i] = r.Aux
+			g.length[i] = r.Length
+			g.flags[i] = r.Flags
+			g.elems[i] = r.Elem
+		}
+		edges += int64(r.Edges)
+		g.outOff[i+1] = edges
+	}
 }
 
-// buildOutgoing fills the outgoing CSR. A node's edges are the union of
-// references across whichever populations hold its id (instance, array, static).
-func (g *ReferenceGraph) buildOutgoing(h *HeapData) {
-	n := len(g.ids)
-	g.outOff = make([]int32, n+1)
-	var total int
-	for i := 0; i < n; i++ {
-		total += len(refsForID(h, g.ids[i]))
-		g.outOff[i+1] = int32(total)
+// idIndex speeds up id lookups for a pass over all edges: a table over the
+// address range narrows each binary search to a few neighbours.
+type idIndex struct {
+	ids   []uint64
+	first []int32 // bucket -> first node at or above the bucket's lowest address
+	shift uint
+}
+
+func newIDIndex(a *offheap.Arena, ids []uint64) *idIndex {
+	x := &idIndex{ids: ids}
+	if len(ids) == 0 {
+		return x
 	}
-	g.outTarget = make([]uint64, total)
-	g.outLabel = make([]int32, total)
-	g.outWeak = make([]uint64, bitsetWords(total))
-	labelIdx := make(map[string]int32)
-	pos := 0
-	for i := 0; i < n; i++ {
+	span := ids[len(ids)-1] - ids[0]
+	for span>>x.shift > uint64(len(ids)) {
+		x.shift++
+	}
+	x.first = offheap.Alloc[int32](a, int(span>>x.shift)+2)
+	bucket := 0
+	for i, id := range ids {
+		for b := int((id - ids[0]) >> x.shift); bucket <= b; bucket++ {
+			x.first[bucket] = int32(i)
+		}
+	}
+	x.first[bucket] = int32(len(ids))
+	return x
+}
+
+// find returns the node index of an id, or -1.
+func (x *idIndex) find(id uint64) int32 {
+	n := len(x.ids)
+	if n == 0 || id < x.ids[0] || id > x.ids[n-1] {
+		return -1
+	}
+	b := (id - x.ids[0]) >> x.shift
+	lo, hi := x.first[b], x.first[b+1]
+	for lo < hi {
+		mid := int32(uint32(lo+hi) >> 1)
+		if x.ids[mid] < id {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if int(lo) < n && x.ids[lo] == id {
+		return lo
+	}
+	return -1
+}
+
+var errTooManyExternal = errors.New("too many references to objects missing from the dump")
+
+// buildOutgoing fills the outgoing CSR. A node's edges are the union of the
+// references of all populations that hold its id.
+func (g *ReferenceGraph) buildOutgoing(h *heap.Heap) {
+	n := len(g.ids)
+	tmp := g.arena.Scope()
+	defer tmp.Close()
+	index := newIDIndex(tmp, g.ids)
+
+	edges := int(g.outOff[n])
+	g.outNode = offheap.Alloc[int32](g.arena, edges)
+	g.outLabel = offheap.Alloc[int32](g.arena, edges)
+	g.outWeak = offheap.Alloc[uint64](g.arena, bitsetWords(edges))
+
+	offheap.Parallel(n, 1<<14, func(from, to int) {
+		k := sort.Search(len(h.Nodes), func(k int) bool { return h.Nodes[k].ID >= g.ids[from] })
+		pos := g.outOff[from]
+		for ; k < len(h.Nodes) && pos < g.outOff[to]; k++ {
+			r := &h.Nodes[k]
+			for e := r.First; e < r.First+int64(r.Edges); e++ {
+				g.outNode[pos] = index.find(h.Targets[e])
+				g.outLabel[pos] = h.EdgeLabels[e]
+				pos++
+			}
+		}
+	})
+
+	referent := int32(math.MaxInt32)
+	for i, l := range g.labels {
+		if l == referentField {
+			referent = int32(i)
+		}
+	}
+	// What is left can't be done in parallel: numbering the targets that aren't
+	// nodes, and setting bits in shared words.
+	extern := offheap.NewSpool[uint64](g.arena)
+	pos, i := 0, -1
+	for k := range h.Nodes {
+		r := &h.Nodes[k]
+		if k == 0 || r.ID != h.Nodes[k-1].ID {
+			i++
+		}
 		// Only a real instance of a java.lang.ref.Reference descendant holds
 		// its referent non-strongly; static fields named "referent" elsewhere
 		// stay strong.
-		weakSrc := g.kinds[i] == kindInstance && g.classIdx[i] >= 0 &&
-			g.classRefKind[g.classIdx[i]] != refKindNone
-		for _, ref := range refsForID(h, g.ids[i]) {
-			g.outTarget[pos] = ref.TargetId
-			g.outLabel[pos] = g.internLabel(labelIdx, ref.RefType)
-			if weakSrc && ref.RefType == referentField {
+		weakSrc := g.kinds[i] == heap.Instance && g.classRefKind[g.classIdx[i]] != refKindNone
+		for e := r.First; e < r.First+int64(r.Edges); e++ {
+			if g.outNode[pos] < 0 {
+				if extern.Len() == math.MaxInt32 {
+					panic(&offheap.Error{Err: errTooManyExternal})
+				}
+				g.outNode[pos] = ^int32(extern.Len())
+				extern.Append(h.Targets[e])
+			}
+			if weakSrc && g.outLabel[pos] == referent {
 				setBit(g.outWeak, pos)
 			}
 			pos++
 		}
 	}
+	g.extern = extern.Finish()
 }
 
-// buildIncoming derives the reverse CSR from the outgoing edges, keeping only
-// edges whose target is a node (the only ones Incoming callers can reach).
+// buildStrings gathers the content of the arrays that back Strings, in the
+// Strings' order.
+func (g *ReferenceGraph) buildStrings(h *heap.Heap) {
+	strNode := offheap.NewSpool[int32](g.arena)
+	strOff := offheap.NewSpool[int64](g.arena)
+	strLen := offheap.NewSpool[uint32](g.arena)
+	strArr := offheap.NewSpool[int32](g.arena)
+	blob := offheap.NewSpool[byte](g.arena)
+	add := func(node, arr int32, off int64, data []byte, enc heap.Encoding) {
+		strNode.Append(node)
+		strArr.Append(arr)
+		strOff.Append(off)
+		strLen.Append(uint32(len(data)) | uint32(enc)<<strLenBits)
+	}
+
+	tmp := g.arena.Scope()
+	defer tmp.Close()
+	// Per array, 1 + the offset at which its content was already copied.
+	copied := offheap.Alloc[int64](tmp, len(g.ids))
+	index := newIDIndex(tmp, g.ids)
+	isString := g.classesNamed("java.lang.String")
+	for i := range g.ids {
+		if g.kinds[i] != heap.Instance || !isString[g.classIdx[i]] {
+			continue
+		}
+		if v, ok := h.Strings[g.ids[i]]; ok {
+			off := int64(blob.Len())
+			blob.AppendSlice([]byte(v))
+			add(int32(i), -1, off, []byte(v), heap.UTF8)
+			continue
+		}
+		if g.flags[i]&heap.HasAux == 0 {
+			continue
+		}
+		arr := index.find(g.aux[i])
+		if arr < 0 || g.kinds[arr] != heap.Primitive {
+			continue
+		}
+		g.flags[arr] |= flagStringBacking
+		// Unless ids collide, h.Nodes and the graph have the same positions.
+		raw := int(arr)
+		if h.Nodes[raw].ID != g.ids[arr] {
+			raw = sort.Search(len(h.Nodes), func(k int) bool { return h.Nodes[k].ID >= g.ids[arr] })
+		}
+		data, enc, ok := h.StringBytes(&heap.Node{Flags: g.flags[i]}, &h.Nodes[raw])
+		if !ok {
+			continue
+		}
+		if copied[arr] == 0 {
+			copied[arr] = 1 + int64(blob.Len())
+			blob.AppendSlice(data)
+		}
+		add(int32(i), arr, copied[arr]-1, data, enc)
+	}
+	g.strNode, g.strArr = strNode.Finish(), strArr.Finish()
+	g.strOff, g.strLen = strOff.Finish(), strLen.Finish()
+	g.strBlob = blob.Finish()
+}
+
+// classesNamed tells, per class index, whether the class has the dotted name.
+func (g *ReferenceGraph) classesNamed(name string) []bool {
+	out := make([]bool, len(g.classNames))
+	for i, n := range g.classNames {
+		out[i] = n == name
+	}
+	return out
+}
+
+// buildIncoming derives the reverse CSR from the outgoing edges to nodes.
 func (g *ReferenceGraph) buildIncoming() {
 	n := len(g.ids)
-	g.inOff = make([]int32, n+1)
-
-	// Resolve each outgoing edge's target node index once; -1 for non-node targets.
-	targetIdx := make([]int32, len(g.outTarget))
-	indeg := make([]int32, n)
-	for e := range g.outTarget {
-		if j, ok := g.nodeIndex(g.outTarget[e]); ok {
-			targetIdx[e] = j
-			indeg[j]++
-		} else {
-			targetIdx[e] = -1
+	// Counting into slot j+2 and summing leaves j's start in slot j+1. Filling
+	// advances it to j's end, which is where j+1 starts: the final offsets.
+	off := offheap.Alloc[int64](g.arena, n+2)
+	for _, j := range g.outNode {
+		if j >= 0 {
+			off[j+2]++
 		}
 	}
-	var total int32
-	for i := 0; i < n; i++ {
-		total += indeg[i]
-		g.inOff[i+1] = total
+	for i := 1; i < len(off); i++ {
+		off[i] += off[i-1]
 	}
-	g.inSrc = make([]int32, total)
-	g.inLabel = make([]int32, total)
-	g.inWeak = make([]uint64, bitsetWords(int(total)))
-
-	// Fill, using a moving cursor per target node.
-	cursor := make([]int32, n)
-	copy(cursor, g.inOff[:n])
+	total := int(off[n+1])
+	g.inSrc = offheap.Alloc[int32](g.arena, total)
+	g.inLabel = offheap.Alloc[int32](g.arena, total)
+	g.inWeak = offheap.Alloc[uint64](g.arena, bitsetWords(total))
 	for src := 0; src < n; src++ {
 		for e := g.outOff[src]; e < g.outOff[src+1]; e++ {
-			j := targetIdx[e]
+			j := g.outNode[e]
 			if j < 0 {
 				continue
 			}
-			p := cursor[j]
+			p := off[j+1]
+			off[j+1]++
 			g.inSrc[p] = int32(src)
 			g.inLabel[p] = g.outLabel[e]
-			if getBit(g.outWeak, int(e)) {
+			if g.edgeWeakOut(e) {
 				setBit(g.inWeak, int(p))
 			}
-			cursor[j] = p + 1
 		}
 	}
+	g.inOff = off[:n+1]
 }
 
 // bitsetWords is the []uint64 length needed for n bits.
@@ -320,20 +462,19 @@ func getBit(bs []uint64, i int) bool { return bs[i>>6]&(1<<(uint(i)&63)) != 0 }
 
 // edgeWeakOut / edgeWeakIn report whether an edge (by position in the
 // respective CSR) is a non-strong referent edge.
-func (g *ReferenceGraph) edgeWeakOut(e int32) bool { return getBit(g.outWeak, int(e)) }
-func (g *ReferenceGraph) edgeWeakIn(e int32) bool  { return getBit(g.inWeak, int(e)) }
+func (g *ReferenceGraph) edgeWeakOut(e int64) bool { return getBit(g.outWeak, int(e)) }
+func (g *ReferenceGraph) edgeWeakIn(e int64) bool  { return getBit(g.inWeak, int(e)) }
 
-// strongInCount counts a node's strong (non-referent) incoming edges. A node
-// held only by soft/weak/phantom/final references is a de-facto root: nothing
-// strongly retains it.
-func (g *ReferenceGraph) strongInCount(i int32) int32 {
-	var c int32
+// stronglyHeld reports whether a node has a strong (non-referent) incoming edge.
+// A node held only by soft/weak/phantom/final references is a de-facto root:
+// nothing strongly retains it.
+func (g *ReferenceGraph) stronglyHeld(i int32) bool {
 	for e := g.inOff[i]; e < g.inOff[i+1]; e++ {
 		if !g.edgeWeakIn(e) {
-			c++
+			return true
 		}
 	}
-	return c
+	return false
 }
 
 // buildLargest records, per class, the largest instance (by shallow size,
@@ -341,9 +482,9 @@ func (g *ReferenceGraph) strongInCount(i int32) int32 {
 // Arrays count; synthetic class nodes don't.
 func (g *ReferenceGraph) buildLargest() {
 	bestSize := make(map[uint64]int64)
-	bestDeg := make(map[uint64]int32)
+	bestDeg := make(map[uint64]int64)
 	for i := 0; i < len(g.ids); i++ {
-		if g.kinds[i] == kindStatic || g.classIdx[i] < 0 {
+		if g.kinds[i] == heap.Static {
 			continue
 		}
 		cid := g.classIDs[g.classIdx[i]]
@@ -360,45 +501,6 @@ func (g *ReferenceGraph) buildLargest() {
 			bestDeg[cid] = deg
 		}
 	}
-}
-
-func (g *ReferenceGraph) internLabel(idx map[string]int32, s string) int32 {
-	if i, ok := idx[s]; ok {
-		return i
-	}
-	i := int32(len(g.labels))
-	g.labels = append(g.labels, s)
-	idx[s] = i
-	return i
-}
-
-// refsForID returns the references a node contributes. For the overwhelmingly
-// common case (an id present in exactly one population) it returns that slice
-// directly; a colliding id gets the union.
-func refsForID(h *HeapData, id uint64) []types.Reference {
-	var refs []types.Reference
-	if o, ok := h.Objects[id]; ok {
-		refs = o.References
-	}
-	if o, ok := h.ArrayObjects[id]; ok {
-		refs = mergeRefs(refs, o.References)
-	}
-	if o, ok := h.StaticHolders[id]; ok {
-		refs = mergeRefs(refs, o.References)
-	}
-	return refs
-}
-
-func mergeRefs(a, b []types.Reference) []types.Reference {
-	if len(a) == 0 {
-		return b
-	}
-	if len(b) == 0 {
-		return a
-	}
-	out := make([]types.Reference, 0, len(a)+len(b))
-	out = append(out, a...)
-	return append(out, b...)
 }
 
 // nodeIndex returns the node index for an object id, or (0,false) if id is not a
@@ -426,7 +528,7 @@ func (g *ReferenceGraph) Incoming(id uint64) []types.Reference {
 		out = append(out, types.Reference{
 			SourceId: g.ids[g.inSrc[e]],
 			TargetId: id,
-			RefType:  g.labels[g.inLabel[e]],
+			RefType:  heap.Label(g.labels, g.inLabel[e]),
 		})
 	}
 	return out
@@ -477,11 +579,19 @@ func (g *ReferenceGraph) Outgoing(id uint64) []types.Reference {
 	for e := lo; e < hi; e++ {
 		out = append(out, types.Reference{
 			SourceId: id,
-			TargetId: g.outTarget[e],
-			RefType:  g.labels[g.outLabel[e]],
+			TargetId: g.targetID(e),
+			RefType:  heap.Label(g.labels, g.outLabel[e]),
 		})
 	}
 	return out
+}
+
+// targetID returns the object id an outgoing edge points at.
+func (g *ReferenceGraph) targetID(e int64) uint64 {
+	if j := g.outNode[e]; j >= 0 {
+		return g.ids[j]
+	}
+	return g.extern[^g.outNode[e]]
 }
 
 // Node returns an object's class id and shallow size, whether it is a regular
@@ -511,39 +621,41 @@ func (g *ReferenceGraph) InstanceCount(classID uint64) int { return g.instCount[
 // class name equals className. Matching by name catches classes loaded under
 // multiple class loaders.
 func (g *ReferenceGraph) InstancesOf(className string) []uint64 {
-	want := normalizeName(className)
+	want := g.classesNamed(normalizeName(className))
 	var out []uint64
-	for i := 0; i < len(g.ids); i++ {
-		if g.kinds[i] == kindStatic {
-			continue
-		}
-		if g.classNameAt(int32(i)) == want {
-			out = append(out, g.ids[i])
+	for i, id := range g.ids {
+		if g.kinds[i] != heap.Static && want[g.classIdx[i]] {
+			out = append(out, id)
 		}
 	}
 	return out
 }
 
-// StringValue returns the resolved value of a java.lang.String instance, if the
-// parser decoded it. On a file-backed graph the value bytes are read from the
-// mapping on demand; only the returned copy touches the Go heap.
+// StringValue returns the value of a java.lang.String instance, if its content
+// was kept.
 func (g *ReferenceGraph) StringValue(id uint64) (string, bool) {
-	if g.strings != nil {
-		v, ok := g.strings[id]
-		return v, ok
-	}
-	i, ok := searchU64(g.strIDs, id)
+	i, ok := g.nodeIndex(id)
 	if !ok {
 		return "", false
 	}
-	return string(g.strBlob[g.strOff[i]:g.strOff[i+1]]), true
+	k := sort.Search(len(g.strNode), func(k int) bool { return g.strNode[k] >= i })
+	if k == len(g.strNode) || g.strNode[k] != i {
+		return "", false
+	}
+	return g.stringAt(k), true
+}
+
+// stringAt decodes the k-th String.
+func (g *ReferenceGraph) stringAt(k int) string {
+	n := int64(g.strLen[k] & strLenMask)
+	return heap.Decode(g.strBlob[g.strOff[k]:g.strOff[k]+n], heap.Encoding(g.strLen[k]>>strLenBits))
 }
 
 // IsStaticHolder reports whether id is a synthetic class node (a static-field
 // holder) rather than a real heap object.
 func (g *ReferenceGraph) IsStaticHolder(id uint64) bool {
 	i, ok := g.nodeIndex(id)
-	return ok && g.kinds[i] == kindStatic
+	return ok && g.kinds[i] == heap.Static
 }
 
 // RepresentativeInstance returns the largest instance of a class (by dotted or
@@ -557,21 +669,14 @@ func (g *ReferenceGraph) RepresentativeInstance(className string) (uint64, bool)
 	return id, ok
 }
 
-// classIDAt returns the class id for a node index (0 if unknown).
-func (g *ReferenceGraph) classIDAt(i int32) uint64 {
-	if ci := g.classIdx[i]; ci >= 0 {
-		return g.classIDs[ci]
-	}
-	return 0
-}
+// classIDAt returns the class id for a node index.
+func (g *ReferenceGraph) classIDAt(i int32) uint64 { return g.classIDs[g.classIdx[i]] }
 
 // classNameAt returns the dotted class name for a node index ("unknown" if the
-// class is unknown or unnamed).
+// class is unnamed).
 func (g *ReferenceGraph) classNameAt(i int32) string {
-	if ci := g.classIdx[i]; ci >= 0 {
-		if name := g.classNames[ci]; name != "" {
-			return name
-		}
+	if name := g.classNames[g.classIdx[i]]; name != "" {
+		return name
 	}
 	return "unknown"
 }
@@ -620,7 +725,7 @@ func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []
 			// (a de-facto root — a soft/weak/phantom referent edge doesn't
 			// retain, so it neither continues a chain nor blocks a terminal).
 			// Real roots take precedence so chains anchor at them.
-			if g.IsRoot(g.ids[node]) || g.strongInCount(node) == 0 {
+			if g.IsRoot(g.ids[node]) || !g.stronglyHeld(node) {
 				terminal, found = node, true
 				break
 			}
@@ -633,7 +738,7 @@ func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []
 					continue
 				}
 				visited[src] = true
-				toLeaf[src] = link{child: node, field: g.labels[g.inLabel[e]]}
+				toLeaf[src] = link{child: node, field: heap.Label(g.labels, g.inLabel[e])}
 				next = append(next, src)
 			}
 		}

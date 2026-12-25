@@ -14,6 +14,7 @@ import (
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
 	"github.com/sachin-handiekar/HeapBuddy/internal/api"
+	"github.com/sachin-handiekar/HeapBuddy/internal/offheap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/parser"
 	"github.com/sachin-handiekar/HeapBuddy/internal/pipeline"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
@@ -69,6 +70,7 @@ func (s *Server) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 	// the bundle takes ownership of the dump file so the interactive views can
 	// be built on demand; the store deletes it on eviction. On any failure we
 	// must release the file (and any graph cache) ourselves.
+	opt := pipeline.Options{TempDir: s.tempDir}
 	graphPath := s.newGraphCachePath()
 	var (
 		stats      *parser.HeapStats
@@ -79,21 +81,27 @@ func (s *Server) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 		// so the interactive views mmap it later instead of re-parsing. A
 		// cache-write failure only costs the fast path, never the analysis.
 		var cacheErr error
-		stats, fullReport, cacheErr, err = pipeline.AnalyzeFileCachingGraph(path, graphPath, false)
+		stats, fullReport, cacheErr, err = pipeline.AnalyzeFileCachingGraph(path, graphPath, opt)
 		if cacheErr != nil {
 			s.logger.Printf("api analyze: graph cache: %v", cacheErr)
 			_ = os.Remove(graphPath)
 			graphPath = ""
 		}
 	} else {
-		stats, fullReport, err = pipeline.AnalyzeFile(path, false)
+		stats, fullReport, err = pipeline.AnalyzeFile(path, opt)
 	}
 	if err != nil {
 		cleanup()
 		if graphPath != "" {
 			_ = os.Remove(graphPath)
 		}
-		writeJSONError(w, http.StatusUnprocessableEntity, "could not analyze heap dump: "+err.Error())
+		status := http.StatusUnprocessableEntity
+		var storage *offheap.Error
+		if errors.As(err, &storage) {
+			status = http.StatusInsufficientStorage // not the dump's fault
+			s.logger.Printf("api analyze %q: %v", filename, err)
+		}
+		writeJSONError(w, status, "could not analyze heap dump: "+err.Error())
 		return
 	}
 
@@ -101,6 +109,7 @@ func (s *Server) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 	// Lazy interactive-view builds re-parse the dump, so they must count
 	// against the same concurrency cap as fresh analyses.
 	bundle.SetBuildGate(s.acquireAnalyzeSlot)
+	bundle.SetTempDir(s.tempDir)
 	if graphPath != "" {
 		bundle.SetGraphFile(graphPath)
 	}

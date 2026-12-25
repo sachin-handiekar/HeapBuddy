@@ -1,6 +1,11 @@
 package analysis
 
-import "sort"
+import (
+	"slices"
+
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
+	"github.com/sachin-handiekar/HeapBuddy/internal/offheap"
+)
 
 // DominatorTree is the dominator tree of the heap object graph, rooted at a
 // virtual super-root (index 0) that points to every GC root and every object
@@ -26,18 +31,27 @@ type DominatorTree struct {
 	childOff []int32 // idx -> [start,end) into childIdx
 	childIdx []int32 // dominator-tree children, sorted by retained desc
 	retained []int64 // idx -> retained size
+
+	arena *offheap.Arena // owns the arrays above
 }
 
-// NewDominatorTree computes the dominator tree over g. totalHeap is used to
+// NewDominatorTree computes the dominator tree over g. It panics with an
+// *offheap.Error if storage runs out. totalHeap is used to
 // derive each node's percentage of the heap.
 func NewDominatorTree(g *ReferenceGraph, totalHeap int64) *DominatorTree {
-	dt := &DominatorTree{g: g, totalHeap: totalHeap}
+	dt := &DominatorTree{g: g, totalHeap: totalHeap, arena: g.arena.Scope()}
 	dt.build()
 	return dt
 }
 
+// Close releases the tree's arrays without waiting for the garbage collector.
+func (dt *DominatorTree) Close() { dt.arena.Close() }
+
 func (dt *DominatorTree) build() {
 	g := dt.g
+	tmp := g.arena.Scope()
+	defer tmp.Close()
+	ints := func(a *offheap.Arena, n int32) []int32 { return offheap.Alloc[int32](a, int(n)) }
 
 	// 1. Node set: the graph already holds a dense, id-sorted node table covering
 	//    every instance, object array, and static holder. Dominator index i maps
@@ -53,56 +67,68 @@ func (dt *DominatorTree) build() {
 	//    edges are read straight from the graph's adjacency arrays; referent
 	//    edges don't retain and are skipped, which keeps a cache's Reference
 	//    objects from appearing to dominate every cached value.
-	isRoot := make([]bool, n)
-	for i := int32(0); i < gn; i++ {
-		isRoot[i+1] = g.IsRoot(g.ids[i]) || g.strongInCount(i) == 0
+	isRoot := offheap.Alloc[bool](tmp, int(n))
+	for id := range g.roots {
+		if i, ok := g.nodeIndex(id); ok {
+			isRoot[i+1] = true
+		}
 	}
+	for _, id := range g.rootIDs {
+		if i, ok := g.nodeIndex(id); ok {
+			isRoot[i+1] = true
+		}
+	}
+	offheap.Parallel(int(gn), 1<<14, func(from, to int) {
+		for i := from; i < to; i++ {
+			if !isRoot[i+1] && !g.stronglyHeld(int32(i)) {
+				isRoot[i+1] = true
+			}
+		}
+	})
 
 	// 3. Iterative DFS from the root, assigning preorder numbers (semi[v] starts
-	//    as v's own dfnum, per Lengauer–Tarjan) and DFS-tree parents.
-	semi := make([]int32, n)
-	parent := make([]int32, n)
-	vertexAt := make([]int32, n) // dfnum -> vertex
+	//    as v's own dfnum, per Lengauer–Tarjan) and DFS-tree parents. The parents
+	//    double as the stack, so only a per-vertex edge cursor is needed.
+	semi := ints(tmp, n)
+	parent := ints(tmp, n)
+	vertexAt := ints(tmp, n) // dfnum -> vertex
+	label := ints(tmp, n)
+	cursor := label // edges already followed; label is not in use yet
 	for i := range semi {
 		semi[i] = -1 // unvisited
 	}
-	type frame struct{ v, p int32 }
 	parent[0] = -1
 	semi[0] = 0
 	dfnum := int32(1)
-	stack := make([]frame, 0, 1024)
-	for i := int32(1); i < n; i++ {
-		if isRoot[i] {
-			stack = append(stack, frame{i, 0})
-		}
-	}
-	for len(stack) > 0 {
-		f := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if semi[f.v] != -1 {
+	for r := int32(1); r < n; r++ {
+		if !isRoot[r] || semi[r] != -1 {
 			continue
 		}
-		semi[f.v] = dfnum
-		parent[f.v] = f.p
-		vertexAt[dfnum] = f.v
+		semi[r], vertexAt[dfnum], parent[r] = dfnum, r, 0
 		dfnum++
-		for e := g.outOff[f.v-1]; e < g.outOff[f.v]; e++ {
-			if g.edgeWeakOut(e) {
+		for v := r; v != 0; {
+			e := g.outOff[v-1] + int64(cursor[v])
+			if e == g.outOff[v] {
+				v = parent[v]
 				continue
 			}
-			if j, ok := g.nodeIndex(g.outTarget[e]); ok && semi[j+1] == -1 {
-				stack = append(stack, frame{j + 1, f.v})
+			cursor[v]++
+			w := g.outNode[e] + 1
+			if w <= 0 || semi[w] != -1 || g.edgeWeakOut(e) {
+				continue
 			}
+			semi[w], vertexAt[dfnum], parent[w] = dfnum, w, v
+			dfnum++
+			v = w
 		}
 	}
 
 	// 4. Lengauer–Tarjan main loop. Buckets are intrusive linked lists, since each
 	//    vertex is in at most one.
-	dt.idom = make([]int32, n)
-	ancestor := make([]int32, n)
-	label := make([]int32, n)
-	bucketHead := make([]int32, n)
-	bucketNext := make([]int32, n)
+	dt.idom = ints(dt.arena, n)
+	ancestor := ints(tmp, n)
+	bucketHead := ints(tmp, n)
+	bucketNext := ints(tmp, n)
 	var path []int32 // reused by compress
 	for v := int32(0); v < n; v++ {
 		dt.idom[v] = -1
@@ -151,15 +177,15 @@ func (dt *DominatorTree) build() {
 
 	// 5. Dominator-tree children (as one flat array), retained sizes, and sorted
 	//    siblings.
-	dt.childOff = make([]int32, n+1)
+	dt.childOff = ints(dt.arena, n+1)
 	for i := int32(1); i < dfnum; i++ {
 		dt.childOff[dt.idom[vertexAt[i]]+1]++
 	}
 	for v := int32(0); v < n; v++ {
 		dt.childOff[v+1] += dt.childOff[v]
 	}
-	dt.childIdx = make([]int32, dfnum-1)
-	next := make([]int32, n)
+	dt.childIdx = ints(dt.arena, dfnum-1)
+	next := bucketNext // no longer in use
 	copy(next, dt.childOff[:n])
 	for i := int32(1); i < dfnum; i++ {
 		w := vertexAt[i]
@@ -168,7 +194,7 @@ func (dt *DominatorTree) build() {
 		next[d]++
 	}
 
-	dt.retained = make([]int64, n)
+	dt.retained = offheap.Alloc[int64](dt.arena, int(n))
 	for i := int32(0); i < dfnum; i++ {
 		w := vertexAt[i]
 		dt.retained[w] = dt.shallow(w)
@@ -180,9 +206,11 @@ func (dt *DominatorTree) build() {
 		dt.retained[dt.idom[w]] += dt.retained[w]
 	}
 
-	for v := int32(0); v < n; v++ {
-		dt.sortByRetainedDesc(dt.childrenAt(v))
-	}
+	offheap.Parallel(int(n), 1<<14, func(from, to int) {
+		for v := from; v < to; v++ {
+			dt.sortByRetainedDesc(dt.childrenAt(int32(v)))
+		}
+	})
 }
 
 // childrenAt returns the dominator-tree children of an index, largest first.
@@ -235,8 +263,13 @@ func (dt *DominatorTree) dtIndexOf(id uint64) (int32, bool) {
 }
 
 func (dt *DominatorTree) sortByRetainedDesc(idxs []int32) {
-	sort.Slice(idxs, func(a, b int) bool {
-		return dt.retained[idxs[a]] > dt.retained[idxs[b]]
+	slices.SortFunc(idxs, func(a, b int32) int {
+		if ra, rb := dt.retained[a], dt.retained[b]; ra > rb {
+			return -1
+		} else if ra < rb {
+			return 1
+		}
+		return int(a) - int(b)
 	})
 }
 
@@ -300,40 +333,38 @@ func (dt *DominatorTree) PercentOfHeap(id uint64) float64 {
 func (dt *DominatorTree) RetainedByClass() map[string]int64 {
 	g := dt.g
 	out := make(map[string]int64)
-	active := make(map[uint64]int) // classID -> instances of it on the current path
+	active := make([]int32, len(g.classIDs)) // instances of a class on the current path
+	tmp := g.arena.Scope()
+	defer tmp.Close()
+	cursor := offheap.Alloc[int32](tmp, int(dt.n)+1) // children already visited
 
-	type frame struct {
-		idx     int32
-		entered bool
-	}
-	stack := []frame{{0, false}}
-	for len(stack) > 0 {
-		n := len(stack) - 1
-		f := stack[n]
-		i := f.idx
-		// i-1 is the graph node index; the virtual root (i==0) and static holders
-		// are descended through but not counted as instances.
-		counts := i != 0 && g.kinds[i-1] != kindStatic
-
-		if !f.entered {
-			stack[n].entered = true
-			if counts {
-				cid := g.classIDAt(i - 1)
-				if active[cid] == 0 { // top-level instance of its class
-					out[g.classNameAt(i-1)] += dt.retained[i]
+	// The virtual root (0) and static holders are descended through but not
+	// counted as instances.
+	counts := func(i int32) bool { return i != 0 && g.kinds[i-1] != heap.Static }
+	for i := int32(0); i >= 0; {
+		if cursor[i] == 0 && counts(i) {
+			c := g.classIdx[i-1]
+			if active[c] == 0 { // top-level instance of its class
+				out[g.classNameAt(i-1)] += dt.retained[i]
+			}
+			active[c]++
+		}
+		if kids := dt.childrenAt(i); int(cursor[i]) < len(kids) {
+			next := kids[cursor[i]]
+			cursor[i]++
+			if dt.childOff[next] == dt.childOff[next+1] { // a leaf, by far the most common
+				if counts(next) && active[g.classIdx[next-1]] == 0 {
+					out[g.classNameAt(next-1)] += dt.retained[next]
 				}
-				active[cid]++
+				continue
 			}
-			for _, c := range dt.childrenAt(i) {
-				stack = append(stack, frame{c, false})
-			}
+			i = next
 			continue
 		}
-
-		stack = stack[:n]
-		if counts {
-			active[g.classIDAt(i-1)]--
+		if counts(i) {
+			active[g.classIdx[i-1]]--
 		}
+		i = dt.idom[i] // -1 above the virtual root
 	}
 	return out
 }

@@ -3,11 +3,12 @@ package analysis
 import (
 	"testing"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
-func obj(id, class uint64, size int64, targets ...uint64) *Object {
-	o := &Object{ObjectId: id, ClassId: class, Size: size}
+func obj(id, class uint64, size int64, targets ...uint64) *hproftest.HeapObject {
+	o := &hproftest.HeapObject{ObjectId: id, ClassId: class, Size: size}
 	for _, t := range targets {
 		o.References = append(o.References, types.Reference{SourceId: id, TargetId: t, RefType: "f"})
 	}
@@ -18,8 +19,8 @@ func obj(id, class uint64, size int64, targets ...uint64) *Object {
 // idom(a)=idom(b)=idom(c)=root, idom(d)=c.
 func TestDominatorsDiamond(t *testing.T) {
 	const a, b, c, d = 1, 2, 3, 4
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			a: obj(a, 10, 10, c),
 			b: obj(b, 10, 10, c),
 			c: obj(c, 11, 10, d),
@@ -30,7 +31,7 @@ func TestDominatorsDiamond(t *testing.T) {
 			10: {ClassName: "A"}, 11: {ClassName: "C"}, 12: {ClassName: "D"},
 		},
 	}
-	dt := NewDominatorTree(NewReferenceGraph(h), 40)
+	dt := NewDominatorTree(NewReferenceGraph(h.Build()), 40)
 
 	// Retained: d=10, c=20, a=10, b=10.
 	for id, want := range map[uint64]int64{a: 10, b: 10, c: 20, d: 10} {
@@ -58,8 +59,8 @@ func TestDominatorsDiamond(t *testing.T) {
 // Linear chain: root -> a -> b -> e ; each dominates the rest of the tail.
 func TestDominatorsLinearChain(t *testing.T) {
 	const a, b, e = 1, 2, 3
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			a: obj(a, 10, 5, b),
 			b: obj(b, 10, 5, e),
 			e: obj(e, 10, 5),
@@ -67,7 +68,7 @@ func TestDominatorsLinearChain(t *testing.T) {
 		GCRoots: map[uint64]string{a: "thread"},
 		Classes: map[uint64]types.ClassInfo{10: {ClassName: "X"}},
 	}
-	dt := NewDominatorTree(NewReferenceGraph(h), 15)
+	dt := NewDominatorTree(NewReferenceGraph(h.Build()), 15)
 
 	for id, want := range map[uint64]int64{a: 15, b: 10, e: 5} {
 		if got := dt.Retained(id); got != want {
@@ -89,8 +90,8 @@ func TestRetainedByClass(t *testing.T) {
 	// root -> a1, a2 (class A) ; a1 -> b1 ; a2 -> b2 (class B, each private)
 	const a1, a2, b1, b2 = 1, 2, 3, 4
 	const classA, classB = 10, 11
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			a1: obj(a1, classA, 10, b1),
 			a2: obj(a2, classA, 10, b2),
 			b1: obj(b1, classB, 5),
@@ -101,7 +102,7 @@ func TestRetainedByClass(t *testing.T) {
 			classA: {ClassName: "A"}, classB: {ClassName: "B"},
 		},
 	}
-	dt := NewDominatorTree(NewReferenceGraph(h), 30)
+	dt := NewDominatorTree(NewReferenceGraph(h.Build()), 30)
 
 	byClass := dt.RetainedByClass()
 	// A retains both A instances and their private B children: 10+5 + 10+5 = 30.
@@ -120,8 +121,8 @@ func TestRetainedByClassNoDoubleCount(t *testing.T) {
 	// root -> outer(A) -> inner(A) -> leaf(B)
 	const outer, inner, leaf = 1, 2, 3
 	const classA, classB = 10, 11
-	h := &HeapData{
-		Objects: map[uint64]*Object{
+	h := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			outer: obj(outer, classA, 10, inner),
 			inner: obj(inner, classA, 10, leaf),
 			leaf:  obj(leaf, classB, 5),
@@ -129,7 +130,7 @@ func TestRetainedByClassNoDoubleCount(t *testing.T) {
 		GCRoots: map[uint64]string{outer: "thread"},
 		Classes: map[uint64]types.ClassInfo{classA: {ClassName: "A"}, classB: {ClassName: "B"}},
 	}
-	dt := NewDominatorTree(NewReferenceGraph(h), 25)
+	dt := NewDominatorTree(NewReferenceGraph(h.Build()), 25)
 
 	byClass := dt.RetainedByClass()
 	// Only outer is a top-level A; its retained subtree is the whole graph (25).
@@ -143,8 +144,8 @@ func TestRetainedByClassNoDoubleCount(t *testing.T) {
 func TestDominatorsSharedHolder(t *testing.T) {
 	// root -> h ; h -> x, y ; x -> leaf ; y -> leaf  => idom(leaf)=h
 	const h0, x, y, leaf = 1, 2, 3, 4
-	hd := &HeapData{
-		Objects: map[uint64]*Object{
+	hd := &hproftest.Heap{
+		Objects: map[uint64]*hproftest.HeapObject{
 			h0:   obj(h0, 10, 8, x, y),
 			x:    obj(x, 10, 8, leaf),
 			y:    obj(y, 10, 8, leaf),
@@ -153,7 +154,7 @@ func TestDominatorsSharedHolder(t *testing.T) {
 		GCRoots: map[uint64]string{h0: "thread"},
 		Classes: map[uint64]types.ClassInfo{10: {ClassName: "N"}},
 	}
-	dt := NewDominatorTree(NewReferenceGraph(hd), 32)
+	dt := NewDominatorTree(NewReferenceGraph(hd.Build()), 32)
 
 	if got := dt.Retained(h0); got != 32 {
 		t.Errorf("Retained(holder) = %d, want 32 (whole graph)", got)

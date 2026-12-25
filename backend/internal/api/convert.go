@@ -371,7 +371,7 @@ func buildWastedDetail(report *types.FullAnalysisReport) *WastedDetail {
 	}
 
 	if r := report.CollectionWaste; r != nil {
-		detail.InefficientCollections = aggregateCollections(r.Collections)
+		detail.InefficientCollections = collectionRows(r.ByClass)
 	}
 
 	if r := report.BoxedNumbers; r != nil {
@@ -418,28 +418,17 @@ func buildWastedDetail(report *types.FullAnalysisReport) *WastedDetail {
 	return detail
 }
 
-// aggregateCollections rolls the per-instance collection waste list up into one
-// row per (class, waste-type), matching the detail table the frontend renders.
-func aggregateCollections(collections []types.CollectionWaste) []InefficientCollectionEntry {
-	type key struct{ class, pattern string }
-	agg := make(map[key]*InefficientCollectionEntry)
-	order := []key{}
-	for _, c := range collections {
-		k := key{normalizeClassName(c.ClassName), c.WasteType}
-		e, ok := agg[k]
-		if !ok {
-			e = &InefficientCollectionEntry{ClassName: k.class, Pattern: k.pattern}
-			agg[k] = e
-			order = append(order, k)
-		}
-		e.Count++
-		e.WastedBytes += c.WastedBytes
+// collectionRows maps the per-class collection waste to detail-table rows.
+func collectionRows(classes []types.CollectionClassWaste) []InefficientCollectionEntry {
+	out := make([]InefficientCollectionEntry, 0, len(classes))
+	for _, c := range classes {
+		out = append(out, InefficientCollectionEntry{
+			ClassName:   normalizeClassName(c.ClassName),
+			Pattern:     c.WasteType,
+			Count:       c.Count,
+			WastedBytes: c.WastedBytes,
+		})
 	}
-	out := make([]InefficientCollectionEntry, 0, len(order))
-	for _, k := range order {
-		out = append(out, *agg[k])
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].WastedBytes > out[j].WastedBytes })
 	return out
 }
 
