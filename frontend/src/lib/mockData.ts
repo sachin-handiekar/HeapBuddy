@@ -704,6 +704,110 @@ export const mockClassLoaders: ClassLoadersView = {
  * Object Inspector data
  * ============================================================ */
 
+export interface OwnerStep {
+  className: string;
+  /** The owner is the class itself, through its static fields. */
+  isClass: boolean;
+  baseCount: number;
+  currentCount: number;
+  baseBytes: number;
+  currentBytes: number;
+}
+
+export interface OwnerGrowth extends OwnerStep {
+  /** From the owner down to where most of its growth is. */
+  path: OwnerStep[];
+}
+
+export interface ClassGrowth {
+  className: string;
+  baseInstances: number;
+  currentInstances: number;
+  baseBytes: number;
+  currentBytes: number;
+}
+
+/** How the live heap changed between two dumps. */
+export interface Comparison {
+  base: HeapReportSummary;
+  current: HeapReportSummary;
+  notes: string[];
+  baseBytes: number;
+  currentBytes: number;
+  baseObjects: number;
+  currentObjects: number;
+  owners: OwnerGrowth[];
+  classes: ClassGrowth[];
+  totalOwners: number;
+  totalClasses: number;
+}
+
+const mockStep = (
+  className: string,
+  baseCount: number,
+  currentCount: number,
+  baseMb: number,
+  currentMb: number,
+  isClass = false,
+): OwnerStep => ({
+  className,
+  isClass,
+  baseCount,
+  currentCount,
+  baseBytes: baseMb * 1024 * 1024,
+  currentBytes: currentMb * 1024 * 1024,
+});
+
+export const mockComparison: Comparison = {
+  base: { ...mockReportSummary, filename: "orders-10-00.hprof", createdAt: "2026-06-21T10:00:00Z" },
+  current: {
+    ...mockReportSummary,
+    filename: "orders-14-00.hprof",
+    createdAt: "2026-06-21T14:00:00Z",
+  },
+  notes: [],
+  baseBytes: 412 * 1024 * 1024,
+  currentBytes: 905 * 1024 * 1024,
+  baseObjects: 6_120_400,
+  currentObjects: 13_377_900,
+  owners: [
+    {
+      ...mockStep("com.acme.session.SessionRegistry", 1, 1, 96, 581, true),
+      path: [
+        mockStep("java.util.concurrent.ConcurrentHashMap", 1, 1, 96, 581),
+        mockStep("com.acme.session.UserSession", 18_200, 110_400, 94, 572),
+      ],
+    },
+    { ...mockStep("java.lang.Thread", 64, 72, 41, 58), path: [] },
+    { ...mockStep("com.acme.catalog.ProductCache", 1, 1, 88, 79, true), path: [] },
+  ],
+  classes: [
+    {
+      className: "byte[]",
+      baseInstances: 1_904_000,
+      currentInstances: 4_310_000,
+      baseBytes: 188 * 1024 * 1024,
+      currentBytes: 467 * 1024 * 1024,
+    },
+    {
+      className: "com.acme.session.UserSession",
+      baseInstances: 18_200,
+      currentInstances: 110_400,
+      baseBytes: 1_164_800,
+      currentBytes: 7_065_600,
+    },
+    {
+      className: "com.acme.catalog.Product",
+      baseInstances: 52_000,
+      currentInstances: 47_100,
+      baseBytes: 3_328_000,
+      currentBytes: 3_014_400,
+    },
+  ],
+  totalOwners: 3,
+  totalClasses: 3,
+};
+
 export interface InspectorField {
   name: string;
   declaredType: string;

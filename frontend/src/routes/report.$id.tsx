@@ -11,6 +11,7 @@ import {
   Download,
   FileArchive,
   FileSearch,
+  GitCompareArrows,
   Layers,
   Loader2,
   ListTree,
@@ -317,6 +318,14 @@ function ReportTopBar({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {s && (
+            <Button asChild variant="outline" size="sm" className="gap-1.5">
+              <Link to="/analyze" search={{ compareTo: s.id }}>
+                <GitCompareArrows className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Compare</span>
+              </Link>
+            </Button>
+          )}
           <Button variant="outline" size="sm" className="gap-1.5" onClick={handleShare}>
             <Share2 className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Share</span>

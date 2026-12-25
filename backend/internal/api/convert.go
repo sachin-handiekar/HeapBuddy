@@ -72,6 +72,8 @@ func BuildBundle(filename string, sizeBytes int64, dumpPath string, cleanup func
 		Threads:      buildThreads(report.Threads, report.LiveBytes()),
 		ClassLoaders: buildClassLoaders(report.ClassLoaders, report.LiveBytes()),
 
+		snapshot: report.Snapshot,
+
 		dumpPath:  dumpPath,
 		cleanup:   cleanup,
 		debug:     debug,
@@ -89,7 +91,7 @@ func buildSummary(filename string, sizeBytes int64, stats *parser.HeapStats, rep
 	return HeapReportSummary{
 		Filename:           filename,
 		SizeBytes:          sizeBytes,
-		CreatedAt:          stats.CreationTime.UTC().Format(time.RFC3339), // when the dump was taken
+		CreatedAt:          stats.CreationTime.UTC().Format(time.RFC3339Nano), // when the dump was taken
 		TotalObjects:       stats.ObjectCount,
 		TotalClasses:       stats.ClassCount,
 		HeapUsedBytes:      stats.TotalBytes,

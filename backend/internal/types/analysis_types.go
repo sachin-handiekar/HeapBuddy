@@ -230,6 +230,8 @@ type FullAnalysisReport struct {
 	// part of TotalHeapUsed, and the next full garbage collection frees them.
 	UnreachableObjects int64
 	UnreachableBytes   int64
+
+	Snapshot *Snapshot `json:"-"` // for comparing dumps
 }
 
 // LiveBytes is the heap in use without the unreachable objects. What something

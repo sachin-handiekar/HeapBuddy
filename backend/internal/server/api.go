@@ -44,6 +44,7 @@ func (s *Server) apiHandler() http.Handler {
 	mux.HandleFunc("GET /api/reports/{id}/wasted", s.handleAPIWasted)
 	mux.HandleFunc("GET /api/reports/{id}/threads", s.handleAPIThreads)
 	mux.HandleFunc("GET /api/reports/{id}/classloaders", s.handleAPIClassLoaders)
+	mux.HandleFunc("GET /api/reports/{id}/compare/{baseId}", s.handleAPICompare)
 	mux.HandleFunc("POST /api/report/{id}/oql", s.handleAPIOQL)
 	return corsMiddleware(mux)
 }
@@ -339,6 +340,19 @@ func (s *Server) handleAPIClassLoaders(w http.ResponseWriter, r *http.Request) {
 	if b, ok := s.lookup(w, r); ok {
 		writeJSON(w, http.StatusOK, b.ClassLoaders)
 	}
+}
+
+func (s *Server) handleAPICompare(w http.ResponseWriter, r *http.Request) {
+	current, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	base, ok := s.store.Get(r.PathValue("baseId"))
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "the report to compare with was not found (it may have expired)")
+		return
+	}
+	writeJSON(w, http.StatusOK, api.Compare(base, current))
 }
 
 func (s *Server) handleAPILeakDetail(w http.ResponseWriter, r *http.Request) {

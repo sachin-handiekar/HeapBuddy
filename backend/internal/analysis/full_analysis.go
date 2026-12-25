@@ -28,6 +28,7 @@ func (a *MemoryAnalyzer) RunFullAnalysis() *types.FullAnalysisReport {
 	report.Threads = a.AnalyzeThreads()
 	report.ClassLoaders = a.AnalyzeClassLoaders()
 	report.LeakSuspects = a.Dominators().LeakSuspects(report.ClassLoaders)
+	report.Snapshot = a.Dominators().Snapshot(report.ClassLoaders)
 
 	retained := a.Dominators().RetainedByClass()
 	for i := range report.MemoryByClass.Entries {
