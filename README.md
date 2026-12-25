@@ -52,6 +52,9 @@ The web report has nine sections, all backed by real analysis of your dump:
 | **Class Loaders** | Classes, instances and retained size per class loader, and loaders of redeployed applications that are still in memory, with what holds them |
 | **OQL Console** | Query the heap with a SQL-like language (see [OQL](#oql)) |
 
+**Compare** in a report's top bar takes a second dump of the same application and
+shows [what grew between the two](#compare-two-dumps).
+
 The **Dominator Tree** and **OQL Console** are **opt-in** — enable them with
 `--enable-advanced-analysis`. By default HeapBuddy does a fast, lean pass and
 builds the heavier object-graph structures only on demand; see
@@ -179,6 +182,27 @@ failure makes it CI-safe.
 | `--temp-dir` | OS temp dir | Where the working files of large dumps go (env `HEAPBUDDY_TEMP_DIR`); see [Large dumps](#large-dumps) |
 | `--debug` | `false` | Verbose parser/diagnostic logging |
 
+### Compare two dumps
+
+```bash
+heapbuddy compare before.hprof after.hprof
+```
+
+Growth over time is much better evidence of a leak than one dump. The comparison
+covers live objects only, and says what holds the growth:
+
+```
+    +21.2MB  static fields of app.Registry  (10.5MB -> 31.7MB, count 1 -> 1)
+    +21.2MB    > java.util.concurrent.ConcurrentHashMap  (count 1 -> 1)
+    ...
+    +20.0MB    > app.Session  (count 10000 -> 30000)
+```
+
+Take both dumps under similar load, after the application has warmed up, so that
+caches filling up don't look like a leak. `--json` prints the comparison as JSON,
+`--max-rows` sets how many owners and classes are listed (default 10), and
+`--temp-dir` works as above.
+
 ### Run the web server
 
 ```bash
@@ -289,6 +313,7 @@ server-side files / fetch arbitrary URLs); enable them with `--allow-local-sourc
 | `GET /api/reports/{id}/wasted` | Detailed wasted-memory breakdown |
 | `GET /api/reports/{id}/threads` | Threads with stacks and local variables |
 | `GET /api/reports/{id}/classloaders` | Class loaders, leaked ones first |
+| `GET /api/reports/{id}/compare/{baseId}` | What grew since the dump of another report |
 | `POST /api/report/{id}/oql` | Run an OQL query (`{"query": "..."}`) — needs `--enable-advanced-analysis` |
 
 The report's `features` object tells the UI which sections the backend can serve,
@@ -479,6 +504,9 @@ cache, which is what determines the speed.
   stopped, and as possibly leaked if another loader of the same type defined at
   least half of its classes. In the second case the dump doesn't say which copy is
   current, and an application that is deployed twice on purpose looks the same.
+- Comparing dumps matches objects by class, not one by one, since the JVM moves
+  objects around. Owners inside another owner are left out if they hold less than
+  0.1% of the live heap.
 - OQL queries derived properties, not arbitrary Java fields; exact-class `FROM`
   only (no `INSTANCEOF`/subclasses), no `ORDER BY`.
 - Retention chains follow instance-field, array-element, and static-field

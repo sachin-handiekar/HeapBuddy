@@ -30,6 +30,8 @@ type Bundle struct {
 	Threads      *ThreadsView
 	ClassLoaders *ClassLoadersView
 
+	snapshot *types.Snapshot // for Compare
+
 	// Inputs retained so the interactive views can be built on demand.
 	dumpPath  string // the analyzed dump, kept until eviction (see cleanup)
 	cleanup   func() // removes dumpPath if the store owns it; nil otherwise

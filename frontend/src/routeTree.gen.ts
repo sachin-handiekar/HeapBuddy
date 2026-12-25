@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as AnalyzeRouteImport } from './routes/analyze'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ReportIdRouteImport } from './routes/report.$id'
+import { Route as CompareBaseCurrentRouteImport } from './routes/compare.$base.$current'
 
 const AnalyzeRoute = AnalyzeRouteImport.update({
   id: '/analyze',
@@ -28,35 +29,44 @@ const ReportIdRoute = ReportIdRouteImport.update({
   path: '/report/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const CompareBaseCurrentRoute = CompareBaseCurrentRouteImport.update({
+  id: '/compare/$base/$current',
+  path: '/compare/$base/$current',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/analyze': typeof AnalyzeRoute
   '/report/$id': typeof ReportIdRoute
+  '/compare/$base/$current': typeof CompareBaseCurrentRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/analyze': typeof AnalyzeRoute
   '/report/$id': typeof ReportIdRoute
+  '/compare/$base/$current': typeof CompareBaseCurrentRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/analyze': typeof AnalyzeRoute
   '/report/$id': typeof ReportIdRoute
+  '/compare/$base/$current': typeof CompareBaseCurrentRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/analyze' | '/report/$id'
+  fullPaths: '/' | '/analyze' | '/report/$id' | '/compare/$base/$current'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/analyze' | '/report/$id'
-  id: '__root__' | '/' | '/analyze' | '/report/$id'
+  to: '/' | '/analyze' | '/report/$id' | '/compare/$base/$current'
+  id: '__root__' | '/' | '/analyze' | '/report/$id' | '/compare/$base/$current'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AnalyzeRoute: typeof AnalyzeRoute
   ReportIdRoute: typeof ReportIdRoute
+  CompareBaseCurrentRoute: typeof CompareBaseCurrentRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -82,6 +92,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ReportIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/compare/$base/$current': {
+      id: '/compare/$base/$current'
+      path: '/compare/$base/$current'
+      fullPath: '/compare/$base/$current'
+      preLoaderRoute: typeof CompareBaseCurrentRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -89,6 +106,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AnalyzeRoute: AnalyzeRoute,
   ReportIdRoute: ReportIdRoute,
+  CompareBaseCurrentRoute: CompareBaseCurrentRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

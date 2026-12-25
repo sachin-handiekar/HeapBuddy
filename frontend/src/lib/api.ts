@@ -5,6 +5,7 @@ import {
   getInspectorRefChildren,
   getLargeHistogram,
   mockClassLoaders,
+  mockComparison,
   mockDelay,
   mockDominators,
   mockHistogram,
@@ -17,6 +18,7 @@ import {
   mockWastedDetail,
   runMockOql,
   type ClassLoadersView,
+  type Comparison,
   type DomNode,
   type DominatorEntry,
   type HeapReport,
@@ -291,6 +293,11 @@ export const api = {
     request<ClassLoadersView>(`/api/reports/${id}/classloaders`, () =>
       mockDelay(mockClassLoaders, 200),
     ),
+  getComparison: (baseId: string, id: string) =>
+    request<Comparison>(
+      `/api/reports/${encodeURIComponent(id)}/compare/${encodeURIComponent(baseId)}`,
+      () => mockDelay(mockComparison, 200),
+    ),
   getOqlExamples: () => mockOqlExamples as readonly OqlExample[],
   runOql: (id: string, query: string) =>
     request<OqlResult>(
@@ -314,6 +321,11 @@ export function formatBytes(bytes: number): string {
     i++;
   }
   return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`;
+}
+
+/** The difference between two sizes, with its sign. */
+export function formatBytesChange(from: number, to: number): string {
+  return `${to < from ? "−" : "+"}${formatBytes(Math.abs(to - from))}`;
 }
 
 export function formatNumber(n: number): string {
