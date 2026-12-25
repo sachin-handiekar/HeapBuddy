@@ -428,7 +428,7 @@ function SectionView({
     return <LeakSuspects reportId={reportId} onInspect={onInspect} />;
   }
   if (section === "wasted") {
-    return <WastedMemory reportId={reportId} />;
+    return <WastedMemory reportId={reportId} onInspect={onInspect} />;
   }
   if (section === "threads") {
     return <Threads reportId={reportId} onInspect={onInspect} />;
@@ -860,6 +860,7 @@ function LeakSuspectsPreview({ data, loading }: { data: LeakSuspect[]; loading: 
 const WASTED_LABEL: Record<WastedCategory["kind"], string> = {
   "duplicate-strings": "Duplicate strings",
   "duplicate-arrays": "Duplicate arrays",
+  "sparse-arrays": "Empty and sparse arrays",
   "inefficient-collections": "Inefficient collections",
   "boxed-numbers": "Boxed numbers",
 };

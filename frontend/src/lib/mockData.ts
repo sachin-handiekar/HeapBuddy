@@ -55,6 +55,7 @@ export interface ClassBreakdownEntry {
 export type WastedCategoryKind =
   | "duplicate-strings"
   | "duplicate-arrays"
+  | "sparse-arrays"
   | "inefficient-collections"
   | "boxed-numbers";
 
@@ -150,6 +151,13 @@ export const mockWasted: WastedCategory[] = [
     description: "Equal-content byte[] and char[] arrays held by multiple owners.",
     wastedBytes: 24_117_248,
     count: 12_804,
+  },
+  {
+    kind: "sparse-arrays",
+    title: "Empty and sparse arrays",
+    description: "Primitive arrays of 1 KB or more that consist almost entirely of zeros.",
+    wastedBytes: 4_390_912,
+    count: 76,
   },
   {
     kind: "inefficient-collections",
@@ -892,6 +900,15 @@ export interface InefficientCollectionEntry {
   wastedBytes: number;
 }
 
+/** Mostly empty arrays of one type; largestId is the biggest of them. */
+export interface SparseArrayEntry {
+  type: string; // "byte[]"
+  count: number;
+  largestId: string;
+  largestBytes: number;
+  wastedBytes: number;
+}
+
 export interface BoxedNumberEntry {
   type: string;           // "java.lang.Long"
   sampleValues: string;   // "1, 2, 3, 128, 4096"
@@ -909,6 +926,7 @@ export interface ObjectHeaderOverheadEntry {
 export interface WastedDetail {
   duplicateStrings: DuplicateStringEntry[];
   duplicateArrays: DuplicateArrayEntry[];
+  sparseArrays: SparseArrayEntry[];
   inefficientCollections: InefficientCollectionEntry[];
   boxedNumbers: BoxedNumberEntry[];
   objectHeaderOverhead: ObjectHeaderOverheadEntry[];
@@ -933,6 +951,10 @@ export const mockWastedDetail: WastedDetail = {
     { preview: "byte[256] ff d8 ff e0 00 10 …", type: "byte[]", length: 256, count: 2_048, wastedBytes: 524_288 },
     { preview: "char[16] 'application/json'", type: "char[]", length: 16, count: 18_432, wastedBytes: 589_824 },
     { preview: "byte[64] 00 00 00 00 …", type: "byte[]", length: 64, count: 9_216, wastedBytes: 589_824 },
+  ],
+  sparseArrays: [
+    { type: "byte[]", count: 64, largestId: "0x4f81920a", largestBytes: 1_048_592, wastedBytes: 4_194_304 },
+    { type: "char[]", count: 12, largestId: "0x4f82a010", largestBytes: 32_784, wastedBytes: 196_608 },
   ],
   inefficientCollections: [
     { className: "java.util.HashMap", pattern: "empty (capacity 16, size 0)", count: 14_336, wastedBytes: 1_146_880 },

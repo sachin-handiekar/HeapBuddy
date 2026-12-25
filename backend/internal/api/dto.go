@@ -203,6 +203,16 @@ type InefficientCollectionEntry struct {
 	WastedBytes int64  `json:"wastedBytes"`
 }
 
+// SparseArrayEntry totals the mostly empty arrays of one type. LargestID is the
+// biggest of them, for the inspector.
+type SparseArrayEntry struct {
+	Type         string `json:"type"`
+	Count        int64  `json:"count"`
+	LargestID    string `json:"largestId"`
+	LargestBytes int64  `json:"largestBytes"`
+	WastedBytes  int64  `json:"wastedBytes"`
+}
+
 type BoxedNumberEntry struct {
 	Type         string `json:"type"`
 	SampleValues string `json:"sampleValues"`
@@ -221,6 +231,7 @@ type ObjectHeaderOverheadEntry struct {
 type WastedDetail struct {
 	DuplicateStrings       []DuplicateStringEntry       `json:"duplicateStrings"`
 	DuplicateArrays        []DuplicateArrayEntry        `json:"duplicateArrays"`
+	SparseArrays           []SparseArrayEntry           `json:"sparseArrays"`
 	InefficientCollections []InefficientCollectionEntry `json:"inefficientCollections"`
 	BoxedNumbers           []BoxedNumberEntry           `json:"boxedNumbers"`
 	ObjectHeaderOverhead   []ObjectHeaderOverheadEntry  `json:"objectHeaderOverhead"`

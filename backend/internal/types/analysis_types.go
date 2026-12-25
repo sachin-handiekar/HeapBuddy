@@ -178,6 +178,16 @@ type ArrayWasteReport struct {
 	HumongousCount    int64
 	HumongousBytes    int64
 	LargestArrayBytes int64
+	SparseByType      []SparseArrayType // by bytes, descending
+}
+
+// SparseArrayType totals the sparse arrays of one element type.
+type SparseArrayType struct {
+	ClassName    string // e.g. "byte[]"
+	Count        int64
+	Bytes        int64 // of the contents, as in SparseBytes; headers would remain
+	LargestID    uint64
+	LargestBytes int64 // with its header
 }
 
 // LeakSuspect is a dominator-tree finding: one object, or many sibling objects

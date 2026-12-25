@@ -47,7 +47,7 @@ The web report has nine sections, all backed by real analysis of your dump:
 | **Dominator Tree** | Objects ranked by **true retained size** (what would be freed if collected), lazily expandable, with per-node share of heap |
 | **Class Histogram** | Per-class instance counts, shallow size, and class-aggregated retained size |
 | **Object Inspector** | Drill into a class/instance: its object fields plus incoming ("who keeps this alive") and outgoing references, navigable |
-| **Duplicates & Wasted** | Duplicate strings, empty and oversized collections (measured from element counts), boxed primitives, duplicate arrays |
+| **Duplicates & Wasted** | Duplicate strings, empty and oversized collections (measured from element counts), boxed primitives, duplicate arrays, large arrays that are mostly empty |
 | **Threads** | Every live thread with its stack at the time of the dump, the objects each frame refers to, and the memory only that thread keeps alive |
 | **Class Loaders** | Classes, instances and retained size per class loader, and loaders of redeployed applications that are still in memory, with what holds them |
 | **OQL Console** | Query the heap with a SQL-like language (see [OQL](#oql)) |

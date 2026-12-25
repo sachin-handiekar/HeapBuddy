@@ -322,8 +322,8 @@ func leakSeverity(percent float64) string {
 }
 
 func buildWastedCategories(report *types.FullAnalysisReport) []WastedCategory {
-	var dupStrBytes, collBytes, boxedBytes, dupArrBytes int64
-	var dupStrCount, collCount, boxedCount, dupArrCount int
+	var dupStrBytes, collBytes, boxedBytes, dupArrBytes, sparseBytes int64
+	var dupStrCount, collCount, boxedCount, dupArrCount, sparseCount int
 
 	if r := report.DuplicateStrings; r != nil {
 		dupStrBytes, dupStrCount = r.TotalWastedBytes, r.DuplicateGroups
@@ -336,6 +336,9 @@ func buildWastedCategories(report *types.FullAnalysisReport) []WastedCategory {
 	}
 	if r := report.DuplicateObjects; r != nil {
 		dupArrBytes, dupArrCount = r.TotalWastedBytes, r.TotalDuplicateGroups
+	}
+	if r := report.ArrayWaste; r != nil {
+		sparseBytes, sparseCount = r.SparseBytes, int(r.SparseCount)
 	}
 
 	return []WastedCategory{
@@ -352,6 +355,13 @@ func buildWastedCategories(report *types.FullAnalysisReport) []WastedCategory {
 			Description: "Primitive arrays with identical content, not counting those behind strings.",
 			WastedBytes: dupArrBytes,
 			Count:       dupArrCount,
+		},
+		{
+			Kind:        "sparse-arrays",
+			Title:       "Empty and sparse arrays",
+			Description: "Primitive arrays of 1 KB or more that consist almost entirely of zeros.",
+			WastedBytes: sparseBytes,
+			Count:       sparseCount,
 		},
 		{
 			Kind:        "inefficient-collections",
@@ -374,6 +384,7 @@ func buildWastedDetail(report *types.FullAnalysisReport) *WastedDetail {
 	detail := &WastedDetail{
 		DuplicateStrings:       []DuplicateStringEntry{},
 		DuplicateArrays:        []DuplicateArrayEntry{},
+		SparseArrays:           []SparseArrayEntry{},
 		InefficientCollections: []InefficientCollectionEntry{},
 		BoxedNumbers:           []BoxedNumberEntry{},
 		ObjectHeaderOverhead:   []ObjectHeaderOverheadEntry{},
@@ -388,6 +399,18 @@ func buildWastedDetail(report *types.FullAnalysisReport) *WastedDetail {
 				Value:       g.Value,
 				Count:       g.Count,
 				WastedBytes: g.WastedBytes,
+			})
+		}
+	}
+
+	if r := report.ArrayWaste; r != nil {
+		for _, t := range r.SparseByType {
+			detail.SparseArrays = append(detail.SparseArrays, SparseArrayEntry{
+				Type:         normalizeClassName(t.ClassName),
+				Count:        t.Count,
+				LargestID:    hexID(t.LargestID),
+				LargestBytes: t.LargestBytes,
+				WastedBytes:  t.Bytes,
 			})
 		}
 	}
@@ -454,21 +477,12 @@ func collectionRows(classes []types.CollectionClassWaste) []InefficientCollectio
 	return out
 }
 
+// totalWasted is the same total that the CLI shows.
 func totalWasted(report *types.FullAnalysisReport) int64 {
-	var total int64
-	if r := report.DuplicateStrings; r != nil {
-		total += r.TotalWastedBytes
+	if report.TopIssues == nil {
+		return 0
 	}
-	if r := report.CollectionWaste; r != nil {
-		total += r.TotalWastedBytes
-	}
-	if r := report.BoxedNumbers; r != nil {
-		total += r.WastedBytes
-	}
-	if r := report.DuplicateObjects; r != nil {
-		total += r.TotalWastedBytes
-	}
-	return total
+	return report.TopIssues.ReclaimableBytes
 }
 
 func jvmVersion(props map[string]string) string {

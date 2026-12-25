@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
 
@@ -49,6 +50,37 @@ func (a *MemoryAnalyzer) AnalyzeArrayWaste() *types.ArrayWasteReport {
 	if totalHeap > 0 {
 		r.SparsePercent = float64(r.SparseBytes) / float64(totalHeap) * 100
 	}
+	if r.SparseCount == 0 {
+		return r
+	}
+
+	g := a.graph()
+	byClass := make(map[int32]*types.SparseArrayType)
+	for i, k := range g.kinds {
+		if k != heap.Primitive || g.flags[i]&heap.Sparse == 0 {
+			continue
+		}
+		t := byClass[g.classIdx[i]]
+		if t == nil {
+			t = &types.SparseArrayType{ClassName: g.classNameAt(int32(i))}
+			byClass[g.classIdx[i]] = t
+		}
+		t.Count++
+		t.Bytes += int64(g.length[i]) * types.PrimitiveSize(g.elems[i])
+		if g.sizes[i] > t.LargestBytes {
+			t.LargestID, t.LargestBytes = g.ids[i], g.sizes[i]
+		}
+	}
+	for _, t := range byClass {
+		r.SparseByType = append(r.SparseByType, *t)
+	}
+	sort.Slice(r.SparseByType, func(i, j int) bool {
+		x, y := &r.SparseByType[i], &r.SparseByType[j]
+		if x.Bytes != y.Bytes {
+			return x.Bytes > y.Bytes
+		}
+		return x.ClassName < y.ClassName
+	})
 	return r
 }
 

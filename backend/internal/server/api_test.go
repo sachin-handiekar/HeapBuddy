@@ -54,8 +54,15 @@ func TestAPIAnalyzeAndFetch(t *testing.T) {
 	if len(report.Histogram) == 0 {
 		t.Error("expected a non-empty histogram")
 	}
-	if len(report.Wasted) != 4 {
-		t.Errorf("expected 4 wasted categories, got %d", len(report.Wasted))
+	var wastedSum, sparse int64
+	for _, w := range report.Wasted {
+		wastedSum += w.WastedBytes
+		if w.Kind == "sparse-arrays" {
+			sparse = w.WastedBytes
+		}
+	}
+	if len(report.Wasted) != 5 || wastedSum != report.Summary.WastedBytes || sparse == 0 {
+		t.Errorf("wasted = %+v, want 5 categories adding up to %d", report.Wasted, report.Summary.WastedBytes)
 	}
 
 	// 3. Granular endpoints
@@ -76,6 +83,12 @@ func TestAPIAnalyzeAndFetch(t *testing.T) {
 
 	var wasted api.WastedDetail
 	getJSON(t, handler, "/api/reports/"+result.ID+"/wasted", &wasted)
+	for _, a := range wasted.SparseArrays {
+		sparse -= a.WastedBytes
+	}
+	if sparse != 0 {
+		t.Errorf("sparse arrays = %+v, which misses the total by %d", wasted.SparseArrays, sparse)
+	}
 
 	// 4. Leak suspects (Phase 2): list + detail, and feature flags on the report.
 	var leaks []api.LeakSuspect
