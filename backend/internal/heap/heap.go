@@ -64,6 +64,10 @@ type Heap struct {
 	Threads  []Thread
 	Layout   types.HeapLayout
 
+	// Incomplete is set if part of the dump could not be read. GC roots may be
+	// among what is missing, so an object they don't reach needn't be garbage.
+	Incomplete bool
+
 	// Strings gives String values directly, for heaps built without backing
 	// arrays.
 	Strings map[uint64]string

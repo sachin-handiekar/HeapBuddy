@@ -20,7 +20,7 @@ import (
 // and are omitted from the tree.
 type DominatorTree struct {
 	g         *ReferenceGraph
-	totalHeap int64
+	totalHeap int64 // base of the percentages: the live bytes
 
 	// Dominator-tree indices are 1..n, where index i corresponds to graph node
 	// i-1; index 0 is the virtual super-root. The dense node table lives on the
@@ -36,8 +36,8 @@ type DominatorTree struct {
 }
 
 // NewDominatorTree computes the dominator tree over g. It panics with an
-// *offheap.Error if storage runs out. totalHeap is used to
-// derive each node's percentage of the heap.
+// *offheap.Error if storage runs out. totalHeap is the size of
+// the live heap, of which each node's percentage is taken.
 func NewDominatorTree(g *ReferenceGraph, totalHeap int64) *DominatorTree {
 	dt := &DominatorTree{g: g, totalHeap: totalHeap, arena: g.arena.Scope()}
 	dt.build()
@@ -127,10 +127,6 @@ func (dt *DominatorTree) build() {
 	for _, i := range gcRoots {
 		visit(i + 1)
 	}
-	live := offheap.Alloc[bool](tmp, int(n))
-	for i := int32(1); i < dfnum; i++ {
-		live[vertexAt[i]] = true
-	}
 	for r := int32(1); r < n; r++ {
 		if isRoot[r] {
 			visit(r)
@@ -165,7 +161,7 @@ func (dt *DominatorTree) build() {
 			if semi[v] == -1 {
 				return // an unreachable predecessor
 			}
-			if live[w] && !live[v] {
+			if g.reach[w-1] == reachStrong && g.reach[v-1] != reachStrong {
 				return
 			}
 			u := eval(v, ancestor, label, semi, &path)
@@ -348,7 +344,7 @@ func (dt *DominatorTree) ChildCount(id uint64) int {
 	return len(dt.childrenAt(i))
 }
 
-// PercentOfHeap returns id's retained size as a percentage of the total heap.
+// PercentOfHeap returns id's retained size as a percentage of the live heap.
 func (dt *DominatorTree) PercentOfHeap(id uint64) float64 {
 	if dt.totalHeap <= 0 {
 		return 0

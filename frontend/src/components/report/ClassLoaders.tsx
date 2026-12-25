@@ -100,7 +100,7 @@ function LeakedLoader({ loader, onInspect }: { loader: ClassLoaderEntry; onInspe
       <h2 className="font-semibold">
         {stopped ? "Leaked class loader" : "Possibly leaked class loader"}
         <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">
-          {formatBytes(loader.retainedBytes)} · {formatPercent(loader.percentOfHeap)} of heap
+          {formatBytes(loader.retainedBytes)} · {formatPercent(loader.percentOfHeap)} of live heap
         </span>
       </h2>
       <p className="mt-1 text-sm text-muted-foreground">

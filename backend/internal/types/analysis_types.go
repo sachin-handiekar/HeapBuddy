@@ -225,4 +225,13 @@ type FullAnalysisReport struct {
 	Recommendations  []Recommendation
 	LeakSuspects     []LeakSuspect
 	TotalHeapUsed    int64
+
+	// Objects no GC root reaches, even through soft or weak references. They are
+	// part of TotalHeapUsed, and the next full garbage collection frees them.
+	UnreachableObjects int64
+	UnreachableBytes   int64
 }
+
+// LiveBytes is the heap in use without the unreachable objects. What something
+// retains is measured against it.
+func (r *FullAnalysisReport) LiveBytes() int64 { return r.TotalHeapUsed - r.UnreachableBytes }

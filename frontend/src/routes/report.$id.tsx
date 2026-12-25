@@ -565,11 +565,15 @@ function StatRow({ report, loading }: { report: HeapReport | undefined; loading:
     {
       label: "Total heap size",
       value: s ? formatBytes(s.heapUsedBytes) : undefined,
-      sub: s ? `${formatPercent(heapPct, 0)} of ${formatBytes(s.heapCapacityBytes)}` : undefined,
+      sub: !s
+        ? undefined
+        : s.unreachableBytes > 0
+          ? `${formatBytes(s.heapUsedBytes - s.unreachableBytes)} live, ${formatBytes(s.unreachableBytes)} garbage`
+          : `${formatPercent(heapPct, 0)} of ${formatBytes(s.heapCapacityBytes)}`,
     },
     {
       label: "Live objects",
-      value: s ? formatNumber(s.totalObjects) : undefined,
+      value: s ? formatNumber(s.totalObjects - s.unreachableObjects) : undefined,
       sub: s ? `${formatNumber(s.gcRoots)} GC roots` : undefined,
     },
     {

@@ -75,7 +75,7 @@ func TestInteractiveViewsOffHeap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
-	dt, err := Dominators(g, res.Report.TotalHeapUsed)
+	dt, err := Dominators(g, res.Report.LiveBytes())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,19 +8,23 @@ package api
 
 // HeapReportSummary is the high-level overview shown on the report landing view.
 type HeapReportSummary struct {
-	ID                string `json:"id"`
-	Filename          string `json:"filename"`
-	SizeBytes         int64  `json:"sizeBytes"`
-	CreatedAt         string `json:"createdAt"`
-	TotalObjects      int64  `json:"totalObjects"`
-	TotalClasses      int64  `json:"totalClasses"`
-	HeapUsedBytes     int64  `json:"heapUsedBytes"`
-	HeapCapacityBytes int64  `json:"heapCapacityBytes"`
-	GCRoots           int64  `json:"gcRoots"`
-	Threads           int    `json:"threads"`
-	LeakSuspects      int    `json:"leakSuspects"`
-	JVMVersion        string `json:"jvmVersion"`
-	WastedBytes       int64  `json:"wastedBytes"`
+	ID           string `json:"id"`
+	Filename     string `json:"filename"`
+	SizeBytes    int64  `json:"sizeBytes"`
+	CreatedAt    string `json:"createdAt"`
+	TotalObjects int64  `json:"totalObjects"`
+	TotalClasses int64  `json:"totalClasses"`
+	// HeapUsedBytes is everything in the dump. UnreachableBytes of it are garbage
+	// not yet collected; retained sizes are given as a percentage of the rest.
+	HeapUsedBytes      int64  `json:"heapUsedBytes"`
+	UnreachableBytes   int64  `json:"unreachableBytes"`
+	UnreachableObjects int64  `json:"unreachableObjects"`
+	HeapCapacityBytes  int64  `json:"heapCapacityBytes"`
+	GCRoots            int64  `json:"gcRoots"`
+	Threads            int    `json:"threads"`
+	LeakSuspects       int    `json:"leakSuspects"`
+	JVMVersion         string `json:"jvmVersion"`
+	WastedBytes        int64  `json:"wastedBytes"`
 	// ObjectLayout names the JVM object layout shallow sizes were computed with.
 	ObjectLayout string `json:"objectLayout"`
 	// Warnings explains why results may be incomplete; empty for a clean dump.

@@ -45,7 +45,7 @@ func (a *MemoryAnalyzer) Graph() *ReferenceGraph { return a.graph() }
 // Dominators returns the dominator tree, building it on first use.
 func (a *MemoryAnalyzer) Dominators() *DominatorTree {
 	if a.dominators == nil {
-		a.dominators = NewDominatorTree(a.graph(), a.totalHeapSize())
+		a.dominators = NewDominatorTree(a.graph(), a.liveHeapSize())
 	}
 	return a.dominators
 }

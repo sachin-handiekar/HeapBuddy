@@ -36,7 +36,7 @@ type Bundle struct {
 	tempDir   string
 	graphPath string              // serialized graph cache (see SetGraphFile); "" = none
 	debug     bool                // parser debug flag for lazy re-parses
-	totalHeap int64               // heap size, for dominator percentages
+	totalHeap int64               // live heap size, for dominator percentages
 	suspects  []types.LeakSuspect // expanded into leak cards on demand
 
 	// buildGate, when set, is consulted before a lazy dump re-parse. It returns

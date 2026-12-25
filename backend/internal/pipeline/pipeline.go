@@ -90,7 +90,7 @@ func LoadGraph(path string, opt Options) (g *analysis.ReferenceGraph, err error)
 	return analysis.NewReferenceGraph(stats.Heap), nil
 }
 
-// Dominators computes the dominator tree of a graph.
+// Dominators computes the dominator tree of a graph. totalHeap is its live bytes.
 func Dominators(g *analysis.ReferenceGraph, totalHeap int64) (dt *analysis.DominatorTree, err error) {
 	defer offheap.Catch(&err)
 	return analysis.NewDominatorTree(g, totalHeap), nil

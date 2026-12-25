@@ -457,6 +457,7 @@ func (p *HProfParser) finish() error {
 	}
 	h.Layout = s.Layout
 	h.Threads = threads
+	h.Incomplete = len(s.Warnings) > 0
 	p.addImplicitRoots(h)
 	s.Heap = h
 	p.computeSizes(h)

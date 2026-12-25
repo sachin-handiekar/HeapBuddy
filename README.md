@@ -439,6 +439,11 @@ An object's retained size is what would be freed if the object went away. Only
 objects that GC roots reach through strong references count as owners: neither
 uncollected garbage nor a soft or weak reference keeps anything alive.
 
+A dump may contain garbage that has not been collected yet. The summary shows how
+much, and what leak suspects, threads and class loaders retain is given as a share
+of the live heap. Class totals and waste cover the whole heap. For a truncated or
+damaged dump no garbage is reported, since the GC roots may be what is missing.
+
 ## Large dumps
 
 HeapBuddy does not need RAM in proportion to the dump. Its tables are kept in

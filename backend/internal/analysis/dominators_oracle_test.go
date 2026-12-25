@@ -113,7 +113,17 @@ func TestRetainedSizeMatchesDefinition(t *testing.T) {
 			}
 		}
 
-		dt := NewDominatorTree(NewReferenceGraph(h.Build()), 1)
+		g := NewReferenceGraph(h.Build())
+		var garbage int64
+		for id, o := range h.Objects {
+			if !live[id] && len(h.GCRoots) > 0 { // without roots, nobody can tell
+				garbage += o.Size
+			}
+		}
+		if _, got := g.Unreachable(); got != garbage {
+			t.Fatalf("seed %d: %d unreachable bytes, want %d", seed, got, garbage)
+		}
+		dt := NewDominatorTree(g, 1)
 		_, all := reachable(0)
 		for i := uint64(1); i <= uint64(n); i++ {
 			_, without := reachable(i)

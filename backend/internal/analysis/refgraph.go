@@ -95,6 +95,8 @@ type ReferenceGraph struct {
 	byName       map[string]uint64 // dotted class name -> class id
 	largest      map[uint64]uint64 // class id -> object id of largest instance
 
+	reach []uint8 // per node: see reachNone
+
 	roots map[uint64]string // GC-root object id -> root-type label
 
 	// Used only while analyzing a dump; absent from the graph-cache file.
@@ -148,6 +150,7 @@ func NewReferenceGraph(h *heap.Heap) *ReferenceGraph {
 	g.buildIncoming()
 	g.buildInstances()
 	g.buildLargest()
+	g.buildReach(h.Incomplete || len(h.GCRoots) == 0)
 	done = true
 	return g
 }
@@ -782,6 +785,9 @@ type ChainStep = types.ChainStep
 // highest reached node becomes a best-effort root. Returns nil if objID is not in
 // the heap.
 //
+// A holder must be at least as reachable as the object: garbage that still points
+// at a live object is not why it is alive.
+//
 // The chain ends at a class: a static field explains itself, and why the class is
 // loaded is a matter of its class loader (see pathsFromRoots).
 func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []ChainStep {
@@ -820,7 +826,7 @@ func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []
 					continue
 				}
 				src := g.inSrc[e]
-				if visited[src] || g.inLabel[e] >= 0 && isClassLink(g.labels[g.inLabel[e]]) {
+				if visited[src] || g.reach[src] < g.reach[start] || g.inLabel[e] >= 0 && isClassLink(g.labels[g.inLabel[e]]) {
 					continue
 				}
 				visited[src] = true
@@ -870,6 +876,69 @@ func isClassLink(label string) bool {
 		return true
 	}
 	return false
+}
+
+// How the GC roots reach a node, weakest first.
+const (
+	reachNone   uint8 = iota // not at all: garbage that has not been collected yet
+	reachWeak                // only through soft, weak, phantom or final references, or unknown
+	reachStrong              // through strong references
+)
+
+// buildReach finds out what the GC roots reach. If some may be missing from the
+// dump, nothing is taken for garbage.
+func (g *ReferenceGraph) buildReach(rootsMissing bool) {
+	g.reach = offheap.Alloc[uint8](g.arena, len(g.ids))
+	tmp := g.arena.Scope()
+	defer tmp.Close()
+	queue := offheap.Alloc[int32](tmp, len(g.ids))
+	n := 0
+	add := func(i int32, how uint8) {
+		if i >= 0 && g.reach[i] == reachNone {
+			g.reach[i] = how
+			queue[n] = i
+			n++
+		}
+	}
+	for _, i := range g.rootNodes() {
+		add(i, reachStrong)
+	}
+	head := 0
+	for ; head < n; head++ {
+		i := queue[head]
+		for e := g.outOff[i]; e < g.outOff[i+1]; e++ {
+			if !g.edgeWeakOut(e) {
+				add(g.outNode[e], reachStrong)
+			}
+		}
+		add(g.classOf(i), reachStrong)
+	}
+	for i, strong := 0, head; i < n; i++ {
+		v := queue[i]
+		for e := g.outOff[v]; e < g.outOff[v+1]; e++ {
+			if i >= strong || g.edgeWeakOut(e) {
+				add(g.outNode[e], reachWeak)
+			}
+		}
+		add(g.classOf(v), reachWeak)
+	}
+	if rootsMissing {
+		for i := range g.reach {
+			g.reach[i] = max(g.reach[i], reachWeak)
+		}
+	}
+}
+
+// Unreachable returns the number and shallow size of the objects that the GC
+// roots don't reach, even through soft or weak references.
+func (g *ReferenceGraph) Unreachable() (count, bytes int64) {
+	for i, how := range g.reach {
+		if how == reachNone && g.kinds[i] != heap.Static {
+			count++
+			bytes += g.sizes[i]
+		}
+	}
+	return count, bytes
 }
 
 // rootNodes returns the nodes of the GC roots, in ascending order.

@@ -161,3 +161,45 @@ func TestHealthyHeapHasNoSuspects(t *testing.T) {
 		t.Errorf("suspects = %+v, want none", s)
 	}
 }
+
+// TestGarbageIsNotLive: garbage is reported apart, and doesn't dilute what the
+// live objects retain.
+func TestGarbageIsNotLive(t *testing.T) {
+	b := jdk()
+	b.Class("app/Owner", "java/lang/Object", ref("data"))
+	thread(b, b.Instance("app/Owner", b.Bytes(make([]byte, 1000)))) // 16 + 1016 bytes
+	for i := 0; i < 9; i++ {
+		b.Bytes(make([]byte, 1984)) // 2000 bytes
+	}
+	r := analyzeDump(t, b).Report
+	if r.UnreachableObjects != 9 || r.UnreachableBytes != 18000 || r.LiveBytes() != 1032 {
+		t.Errorf("unreachable = %d objects, %d bytes; live = %d bytes; want 9, 18000, 1032",
+			r.UnreachableObjects, r.UnreachableBytes, r.LiveBytes())
+	}
+	if len(r.LeakSuspects) != 1 || r.LeakSuspects[0].Percent != 100 {
+		t.Errorf("suspects = %+v, want the owner with 100%% of the live heap", r.LeakSuspects)
+	}
+}
+
+// TestTruncatedDumpReportsNoGarbage: roots come last in a dump, so in a truncated
+// one an object without a root needn't be garbage.
+func TestTruncatedDumpReportsNoGarbage(t *testing.T) {
+	b := jdk()
+	b.Class("app/Owner", "java/lang/Object", ref("data"))
+	for i := 0; i < 20; i++ {
+		thread(b, b.Instance("app/Owner", b.Bytes(make([]byte, 1000))))
+	}
+	full := b.Build()
+	path := filepath.Join(t.TempDir(), "x.hprof")
+	if err := os.WriteFile(path, full[:len(full)-1500], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Analyze(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	if r := res.Report; len(res.Stats.Warnings) == 0 || r.UnreachableBytes != 0 || r.LiveBytes() != r.TotalHeapUsed {
+		t.Errorf("warnings %q, unreachable %d of %d bytes; want a warning and none", res.Stats.Warnings, r.UnreachableBytes, r.TotalHeapUsed)
+	}
+}

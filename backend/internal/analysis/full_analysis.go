@@ -14,6 +14,8 @@ func (a *MemoryAnalyzer) RunFullAnalysis() *types.FullAnalysisReport {
 		TotalHeapUsed: a.totalHeapSize(),
 	}
 
+	report.UnreachableObjects, report.UnreachableBytes = a.graph().Unreachable()
+
 	report.DuplicateStrings = a.AnalyzeDuplicateStrings()
 	report.DuplicateObjects = a.AnalyzeDuplicateArrays()
 	report.CollectionWaste = a.AnalyzeCollectionWaste()
@@ -219,6 +221,12 @@ func (a *MemoryAnalyzer) totalHeapSize() int64 {
 		total += ci.InstanceSize + ci.ArrayBytes
 	}
 	return total
+}
+
+// liveHeapSize is totalHeapSize without the unreachable objects.
+func (a *MemoryAnalyzer) liveHeapSize() int64 {
+	_, garbage := a.graph().Unreachable()
+	return a.totalHeapSize() - garbage
 }
 
 // AnalyzeMemoryByClass computes a "where memory goes" breakdown by class

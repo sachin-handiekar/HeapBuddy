@@ -33,7 +33,7 @@ import (
 // at load; they are thousands of entries.
 
 const (
-	graphFileMagic  = "HBGC0004"         // HeapBuddy Graph Cache, format 4 (instances per class)
+	graphFileMagic  = "HBGC0005"         // HeapBuddy Graph Cache, format 5 (reachability)
 	graphFileEndian = 0x0123456789ABCDEF // written natively; mismatch = foreign file
 	graphHeaderSize = 8 + 10*8           // magic + endian + 9 counts
 )
@@ -150,6 +150,7 @@ func (g *ReferenceGraph) writeTo(f *os.File) error {
 	writeSlice(e, g.classNode)
 	writeSlice(e, g.instOff)
 	writeSlice(e, g.instNode)
+	writeSlice(e, g.reach)
 	e.pad()
 	return e.err
 }
@@ -242,6 +243,7 @@ func decodeGraph(data []byte, path string) (*ReferenceGraph, error) {
 	g.classNode = viewSlice[int32](d, nClasses)
 	g.instOff = viewSlice[int64](d, offLen(nClasses))
 	g.instNode = viewSlice[int32](d, nInst)
+	g.reach = viewSlice[uint8](d, nNodes)
 	d.padCheck()
 	if d.err != nil {
 		return nil, d.err

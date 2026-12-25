@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
@@ -196,10 +197,24 @@ func TestOnlyLiveObjectsRetainLiveObjects(t *testing.T) {
 			11: {ClassName: "java/lang/ref/WeakReference"},
 		},
 	}
-	dt := NewDominatorTree(NewReferenceGraph(h.Build()), 1151)
+	g := NewReferenceGraph(h.Build())
+	dt := NewDominatorTree(g, 1101)
 	for id, want := range map[uint64]int64{root: 1031, owner: 1010, data: 1000, garbage: 50, weakRef: 20, cached: 70} {
 		if got := dt.Retained(id); got != want {
 			t.Errorf("Retained(%d) = %d, want %d", id, got, want)
 		}
+	}
+
+	if n, bytes := g.Unreachable(); n != 1 || bytes != 50 {
+		t.Errorf("Unreachable() = %d objects, %d bytes, want the garbage only: 1, 50", n, bytes)
+	}
+	// The chain leads to the live owner, though the garbage and the cached object
+	// are nearer to being roots: nothing holds them.
+	var chain []uint64
+	for _, step := range g.RetentionChain(data, 25, 1000) {
+		chain = append(chain, step.ObjectID)
+	}
+	if want := []uint64{root, owner, data}; !slices.Equal(chain, want) {
+		t.Errorf("RetentionChain(data) = %v, want %v", chain, want)
 	}
 }

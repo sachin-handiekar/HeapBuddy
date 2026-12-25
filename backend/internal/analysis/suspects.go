@@ -61,6 +61,9 @@ func (dt *DominatorTree) LeakSuspects(loaders []types.ClassLoaderInfo) []types.L
 	var examine func(siblings []int32)
 	examine = func(siblings []int32) {
 		for _, i := range siblings {
+			if dt.g.reach[i-1] == reachNone {
+				continue // garbage is no leak: the next collection frees it
+			}
 			if healthy[i] {
 				examine(dt.childrenAt(i)) // recursion is as deep as loaders are nested
 				continue

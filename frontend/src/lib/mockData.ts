@@ -7,7 +7,11 @@ export interface HeapReportSummary {
   createdAt: string;
   totalObjects: number;
   totalClasses: number;
+  /** Everything in the dump, garbage included. */
   heapUsedBytes: number;
+  /** Garbage not yet collected: part of heapUsedBytes, 0 if there is none or it can't be told. */
+  unreachableBytes: number;
+  unreachableObjects: number;
   heapCapacityBytes: number;
   gcRoots: number;
   threads: number;
@@ -98,6 +102,8 @@ export const mockReportSummary: HeapReportSummary = {
   totalObjects: 18_924_551,
   totalClasses: 24_178,
   heapUsedBytes: 1_204_383_104,
+  unreachableBytes: 96_468_992,
+  unreachableObjects: 1_204_118,
   heapCapacityBytes: 2_147_483_648,
   gcRoots: 4_281,
   threads: 64,

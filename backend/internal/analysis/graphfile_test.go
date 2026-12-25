@@ -130,6 +130,10 @@ func TestGraphFileRoundTrip(t *testing.T) {
 		t.Errorf("RetentionChain(3) = %+v, want %+v", got, want)
 	}
 
+	if !reflect.DeepEqual(loaded.reach, orig.reach) {
+		t.Errorf("reach = %v, want %v", loaded.reach, orig.reach)
+	}
+
 	const totalHeap = 200
 	dtGot, dtWant := NewDominatorTree(loaded, totalHeap), NewDominatorTree(orig, totalHeap)
 	for _, id := range allIDs {

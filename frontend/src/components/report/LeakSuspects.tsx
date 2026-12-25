@@ -94,7 +94,7 @@ function LeakCard({
             {formatBytes(leak.retainedBytes)}
           </div>
           <div className="font-mono text-[11px] text-muted-foreground">
-            {formatPercent(leak.percentOfHeap)} of heap
+            {formatPercent(leak.percentOfHeap)} of live heap
           </div>
         </div>
       </header>

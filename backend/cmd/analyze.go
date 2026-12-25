@@ -107,6 +107,11 @@ Example:
 		fmt.Printf("  Total Objects:    %s\n", formatCount(float64(stats.ObjectCount)))
 		fmt.Printf("  Total Classes:    %s\n", formatCount(float64(stats.ClassCount)))
 		fmt.Printf("  Total Heap Size:  %s\n", formatBytes(stats.TotalBytes))
+		if n := fullReport.UnreachableBytes; n > 0 {
+			fmt.Printf("  Live:             %s\n", formatBytes(fullReport.LiveBytes()))
+			fmt.Printf("  Unreachable:      %s in %s objects (garbage not yet collected)\n",
+				formatBytes(n), formatCount(float64(fullReport.UnreachableObjects)))
+		}
 		fmt.Printf("  Instance Objects: %s (%s)\n", formatCount(float64(stats.ObjectCount-stats.ArrayCount)), formatBytes(stats.InstanceBytes))
 		fmt.Printf("  Array Objects:    %s (%s)\n", formatCount(float64(stats.ArrayCount)), formatBytes(stats.ArrayBytes))
 		if stats.JavaStringCount > 0 {
@@ -376,7 +381,7 @@ func printLeakSuspects(suspects []types.LeakSuspect, analyzer *analysis.MemoryAn
 		case s.Count > 1:
 			who = fmt.Sprintf("%d x %s", s.Count, who)
 		}
-		fmt.Printf("  %d. %s retains %s (%.1f%% of heap)\n", i+1, who, formatBytes(s.RetainedBytes), s.Percent)
+		fmt.Printf("  %d. %s retains %s (%.1f%% of live heap)\n", i+1, who, formatBytes(s.RetainedBytes), s.Percent)
 		if s.IsLoader {
 			printChain(s.Path)
 			continue

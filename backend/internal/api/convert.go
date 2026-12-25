@@ -69,13 +69,13 @@ func BuildBundle(filename string, sizeBytes int64, dumpPath string, cleanup func
 		Report: heapReport,
 		Wasted: buildWastedDetail(report),
 
-		Threads:      buildThreads(report.Threads, summary.HeapUsedBytes),
-		ClassLoaders: buildClassLoaders(report.ClassLoaders, summary.HeapUsedBytes),
+		Threads:      buildThreads(report.Threads, report.LiveBytes()),
+		ClassLoaders: buildClassLoaders(report.ClassLoaders, report.LiveBytes()),
 
 		dumpPath:  dumpPath,
 		cleanup:   cleanup,
 		debug:     debug,
-		totalHeap: summary.HeapUsedBytes,
+		totalHeap: report.LiveBytes(),
 		suspects:  report.LeakSuspects,
 	}
 }
@@ -87,20 +87,22 @@ func buildSummary(filename string, sizeBytes int64, stats *parser.HeapStats, rep
 	}
 
 	return HeapReportSummary{
-		Filename:          filename,
-		SizeBytes:         sizeBytes,
-		CreatedAt:         stats.CreationTime.UTC().Format(time.RFC3339), // when the dump was taken
-		TotalObjects:      stats.ObjectCount,
-		TotalClasses:      stats.ClassCount,
-		HeapUsedBytes:     stats.TotalBytes,
-		HeapCapacityBytes: capacity,
-		GCRoots:           int64(stats.GCRootCount),
-		Threads:           len(stats.ThreadRoots),
-		LeakSuspects:      leakSuspects,
-		JVMVersion:        jvmVersion(stats.SystemProps),
-		WastedBytes:       totalWasted(report),
-		ObjectLayout:      stats.Layout.Name,
-		Warnings:          append([]string{}, stats.Warnings...), // non-nil, for JSON
+		Filename:           filename,
+		SizeBytes:          sizeBytes,
+		CreatedAt:          stats.CreationTime.UTC().Format(time.RFC3339), // when the dump was taken
+		TotalObjects:       stats.ObjectCount,
+		TotalClasses:       stats.ClassCount,
+		HeapUsedBytes:      stats.TotalBytes,
+		UnreachableBytes:   report.UnreachableBytes,
+		UnreachableObjects: report.UnreachableObjects,
+		HeapCapacityBytes:  capacity,
+		GCRoots:            int64(stats.GCRootCount),
+		Threads:            len(stats.ThreadRoots),
+		LeakSuspects:       leakSuspects,
+		JVMVersion:         jvmVersion(stats.SystemProps),
+		WastedBytes:        totalWasted(report),
+		ObjectLayout:       stats.Layout.Name,
+		Warnings:           append([]string{}, stats.Warnings...), // non-nil, for JSON
 	}
 }
 
@@ -192,7 +194,7 @@ func buildLeakSuspects(suspects []types.LeakSuspect) []LeakSuspect {
 		}
 		out = append(out, LeakSuspect{
 			ID:            fmt.Sprintf("leak_%d", i),
-			Title:         fmt.Sprintf("%s %s %.1f%% of the heap", who, verb, s.Percent),
+			Title:         fmt.Sprintf("%s %s %.1f%% of the live heap", who, verb, s.Percent),
 			ClassName:     s.ClassName,
 			RetainedBytes: s.RetainedBytes,
 			PercentOfHeap: s.Percent,
