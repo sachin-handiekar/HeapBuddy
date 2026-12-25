@@ -545,3 +545,42 @@ func newAPIUploadRequest(t *testing.T, path string) *http.Request {
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	return req
 }
+
+func TestAPIThreadsAndClassLoaders(t *testing.T) {
+	h := New().Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newAPIUploadRequest(t, sampleDump))
+	var res struct{ ID string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || res.ID == "" {
+		t.Fatalf("analyze: %d %s", rec.Code, rec.Body)
+	}
+
+	var threads api.ThreadsView
+	getJSON(t, h, "/api/reports/"+res.ID+"/threads", &threads)
+	if threads.Total != 7 || threads.Threads[0].Name != "main" {
+		t.Fatalf("threads = %+v", threads)
+	}
+	stack := threads.Threads[0].Frames
+	if len(stack) != 3 || stack[2].ClassName != "HeapDumpGenerator" || stack[2].Method != "main" || stack[2].Line != 30 {
+		t.Fatalf("main's stack = %+v", stack)
+	}
+	local := stack[2].Locals[0]
+	var data api.InspectorData
+	getJSON(t, h, "/api/reports/"+res.ID+"/inspect?class=x&hash="+local.ID, &data)
+	if data.ClassName != local.ClassName || data.RetainedBytes != local.RetainedBytes {
+		t.Errorf("inspected local = %+v, want %+v", data, local)
+	}
+	held := false
+	for _, ref := range data.Incoming {
+		held = held || ref.ID == threads.Threads[0].ID
+	}
+	if !held {
+		t.Errorf("the thread isn't among the holders of its local: %+v", data.Incoming)
+	}
+
+	var loaders api.ClassLoadersView
+	getJSON(t, h, "/api/reports/"+res.ID+"/classloaders", &loaders)
+	if loaders.Total != 2 || loaders.Leaked != 0 || loaders.Loaders[0].Name != "app" {
+		t.Errorf("class loaders = %+v", loaders)
+	}
+}

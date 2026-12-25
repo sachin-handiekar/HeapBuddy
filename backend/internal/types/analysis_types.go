@@ -186,7 +186,9 @@ type LeakSuspect struct {
 	ObjectID      uint64 // the object, or the largest of the group
 	ClassName     string
 	IsClass       bool // the retainer is a class, through its static fields
-	Count         int  // 1 for a single object; group size otherwise
+	IsLoader      bool // the retainer is a leaked class loader; see Path
+	Path          []ChainStep
+	Count         int // 1 for a single object; group size otherwise
 	RetainedBytes int64
 	Percent       float64
 	// The accumulation point is where the retained memory fans out: following
@@ -199,6 +201,8 @@ type LeakSuspect struct {
 }
 
 type FullAnalysisReport struct {
+	Threads          []ThreadInfo
+	ClassLoaders     []ClassLoaderInfo
 	DuplicateStrings *DuplicateStringReport
 	DuplicateObjects *DuplicateObjectReport
 	CollectionWaste  *CollectionWasteReport

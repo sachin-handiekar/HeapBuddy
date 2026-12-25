@@ -29,12 +29,28 @@ const (
 //     least groupThresholdPercent (for example thousands of leaked sessions).
 //
 // A class with many instances is not in itself suspicious: byte[] tops most
-// healthy heaps, but it is the owners of the arrays that explain why.
-func (dt *DominatorTree) LeakSuspects() []types.LeakSuspect {
+// healthy heaps, but it is the owners of the arrays that explain why. The same
+// goes for class loaders: an application's loader retains all its static data. So
+// a loader is a suspect only if loaders (see AnalyzeClassLoaders) says it leaked;
+// otherwise what it retains is examined in its place.
+func (dt *DominatorTree) LeakSuspects(loaders []types.ClassLoaderInfo) []types.LeakSuspect {
 	if dt.totalHeap <= 0 {
 		return nil
 	}
 	var out []types.LeakSuspect
+
+	leaked := make(map[int32]*types.ClassLoaderInfo)
+	healthy := make(map[int32]bool)
+	for i := range loaders {
+		l, ok := dt.dtIndexOf(loaders[i].ObjectId)
+		switch {
+		case !ok:
+		case loaders[i].Leak != "":
+			leaked[l] = &loaders[i]
+		default:
+			healthy[l] = true
+		}
+	}
 
 	type group struct {
 		largest  int32
@@ -42,23 +58,48 @@ func (dt *DominatorTree) LeakSuspects() []types.LeakSuspect {
 		retained int64
 	}
 	groups := make(map[string]*group)
-	for _, i := range dt.childrenAt(0) { // largest first
-		if percentOf(dt.retained[i], dt.totalHeap) >= leakThresholdPercent {
-			out = append(out, dt.suspect(i, 1, dt.retained[i]))
-			continue
+	var examine func(siblings []int32)
+	examine = func(siblings []int32) {
+		for _, i := range siblings {
+			if healthy[i] {
+				examine(dt.childrenAt(i)) // recursion is as deep as loaders are nested
+				continue
+			}
+			if percentOf(dt.retained[i], dt.totalHeap) >= leakThresholdPercent {
+				// If the memory is that of a leaked loader, name the loader rather than
+				// what holds it, such as a pooled thread: its path shows both.
+				node := i
+				for leaked[node] == nil {
+					if node = dt.mainChild(node); node == 0 {
+						break
+					}
+				}
+				if l := leaked[node]; l != nil && percentOf(dt.retained[node], dt.totalHeap) >= leakThresholdPercent {
+					s := dt.suspect(node, 1, dt.retained[node])
+					s.IsLoader, s.Path = true, l.Path
+					out = append(out, s)
+				} else {
+					out = append(out, dt.suspect(i, 1, dt.retained[i]))
+				}
+				continue
+			}
+			if dt.g.kinds[i-1] == heap.Static {
+				continue // distinct classes that happen to share a kind, not a group
+			}
+			name := dt.g.classNameAt(i - 1)
+			g := groups[name]
+			if g == nil {
+				g = &group{largest: i}
+				groups[name] = g
+			}
+			if dt.retained[i] > dt.retained[g.largest] {
+				g.largest = i
+			}
+			g.count++
+			g.retained += dt.retained[i]
 		}
-		if dt.g.kinds[i-1] == heap.Static {
-			continue // distinct classes that happen to share a kind, not a group
-		}
-		name := dt.g.classNameAt(i - 1)
-		g := groups[name]
-		if g == nil {
-			g = &group{largest: i}
-			groups[name] = g
-		}
-		g.count++
-		g.retained += dt.retained[i]
 	}
+	examine(dt.childrenAt(0))
 	for _, g := range groups {
 		if g.count > 1 && percentOf(g.retained, dt.totalHeap) >= groupThresholdPercent {
 			out = append(out, dt.suspect(g.largest, g.count, g.retained))
@@ -76,14 +117,20 @@ func (dt *DominatorTree) LeakSuspects() []types.LeakSuspect {
 	return out
 }
 
+// mainChild returns the child holding most of what i retains, or 0 if the memory
+// is spread over several.
+func (dt *DominatorTree) mainChild(i int32) int32 {
+	kids := dt.childrenAt(i)
+	if len(kids) == 0 || float64(dt.retained[kids[0]]) < accumulationShare*float64(dt.retained[i]) {
+		return 0
+	}
+	return kids[0]
+}
+
 func (dt *DominatorTree) suspect(i int32, count int, retained int64) types.LeakSuspect {
 	acc := i
-	for {
-		kids := dt.childrenAt(acc)
-		if len(kids) == 0 || float64(dt.retained[kids[0]]) < accumulationShare*float64(dt.retained[acc]) {
-			break
-		}
-		acc = kids[0]
+	for next := dt.mainChild(acc); next != 0; next = dt.mainChild(acc) {
+		acc = next
 	}
 	return types.LeakSuspect{
 		ObjectID:             dt.g.ids[i-1],

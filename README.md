@@ -38,7 +38,7 @@ or building from source? See [Getting started](#getting-started).
 
 ## What you get
 
-The web report has seven sections, all backed by real analysis of your dump:
+The web report has nine sections, all backed by real analysis of your dump:
 
 | Section | What it shows |
 |---|---|
@@ -48,6 +48,8 @@ The web report has seven sections, all backed by real analysis of your dump:
 | **Class Histogram** | Per-class instance counts, shallow size, and class-aggregated retained size |
 | **Object Inspector** | Drill into a class/instance: its object fields plus incoming ("who keeps this alive") and outgoing references, navigable |
 | **Duplicates & Wasted** | Duplicate strings, empty and oversized collections (measured from element counts), boxed primitives, duplicate arrays |
+| **Threads** | Every live thread with its stack at the time of the dump, the objects each frame refers to, and the memory only that thread keeps alive |
+| **Class Loaders** | Classes, instances and retained size per class loader, and loaders of redeployed applications that are still in memory, with what holds them |
 | **OQL Console** | Query the heap with a SQL-like language (see [OQL](#oql)) |
 
 The **Dominator Tree** and **OQL Console** are **opt-in** — enable them with
@@ -170,7 +172,8 @@ failure makes it CI-safe.
 | `--json` | `false` | Emit analysis as JSON on stdout |
 | `--max-classes` | `10` | Classes shown in the histogram |
 | `--max-duplicates` | `10` | Duplicate string groups shown |
-| `--analyze-threads` | `false` | List threads by retained size |
+| `--analyze-threads` | `false` | List threads by retained size, with their stacks and local variables |
+| `--analyze-classloaders` | `false` | List class loaders by retained size, and what keeps leaked ones loaded |
 | `--analyze-collections` | `false` | List the collections wasting the most memory |
 | `--max-chain` | `25` | Max reference-chain length shown for leak suspects |
 | `--temp-dir` | OS temp dir | Where the working files of large dumps go (env `HEAPBUDDY_TEMP_DIR`); see [Large dumps](#large-dumps) |
@@ -284,6 +287,8 @@ server-side files / fetch arbitrary URLs); enable them with `--allow-local-sourc
 | `GET /api/reports/{id}/inspect?class=&hash=` | Object inspector view |
 | `GET /api/reports/{id}/inspect/{parentId}/{direction}` | Lazy incoming/outgoing references |
 | `GET /api/reports/{id}/wasted` | Detailed wasted-memory breakdown |
+| `GET /api/reports/{id}/threads` | Threads with stacks and local variables |
+| `GET /api/reports/{id}/classloaders` | Class loaders, leaked ones first |
 | `POST /api/report/{id}/oql` | Run an OQL query (`{"query": "..."}`) — needs `--enable-advanced-analysis` |
 
 The report's `features` object tells the UI which sections the backend can serve,
@@ -342,6 +347,9 @@ arbitrary Java fields — referencing an unsupported field (e.g. a collection's
 - **Reference graph** (`internal/analysis/refgraph.go`) builds the reverse
   ("who points at me?") index over instance fields, array elements, and static
   fields, and anchors retention chains at real GC roots.
+- **Threads and class loaders:** local variables count as held by their thread.
+  Every object holds its class, and a class and its loader hold each other, so one
+  leftover object of a redeployed application is shown to retain all of it.
 - **Dominator tree** (`internal/analysis/dominators.go`) computes immediate
   dominators (iterative Lengauer–Tarjan) and exact retained sizes; class-retained
   sizes are derived from it.
@@ -446,10 +454,15 @@ cache, which is what determines the speed.
 
 ## Known limitations
 
-- `java.lang.Class` objects themselves are not counted, and references from
-  classes to their class loader are not modeled, so class-loader leaks are not
-  attributed to the loader.
-
+- The memory of `java.lang.Class` objects themselves, and of class metadata
+  (Metaspace), is not counted.
+- HPROF doesn't record the names of local variables, so a frame lists objects
+  only. Threads without a Java stack, and virtual threads that the dump doesn't
+  record as threads, have no frames.
+- A class loader is reported as leaked if Tomcat has marked its application as
+  stopped, and as possibly leaked if another loader of the same type defined at
+  least half of its classes. In the second case the dump doesn't say which copy is
+  current, and an application that is deployed twice on purpose looks the same.
 - OQL queries derived properties, not arbitrary Java fields; exact-class `FROM`
   only (no `INSTANCEOF`/subclasses), no `ORDER BY`.
 - Retention chains follow instance-field, array-element, and static-field

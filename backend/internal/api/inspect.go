@@ -58,8 +58,8 @@ func BuildInspectorData(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, 
 		Instances:     g.InstanceCount(classID),
 		Fields:        buildInspectorFields(g, dt, objID),
 		Statics:       []InspectorField{}, // parser does not retain static field data
-		Incoming:      refNodes(g, dt, g.Incoming(objID), directionIncoming),
-		Outgoing:      refNodes(g, dt, g.Outgoing(objID), directionOutgoing),
+		Incoming:      refNodes(g, dt, g.IncomingN(objID, maxRefNodes), directionIncoming),
+		Outgoing:      refNodes(g, dt, g.OutgoingN(objID, maxRefNodes), directionOutgoing),
 	}, true
 }
 
@@ -80,21 +80,21 @@ func BuildRefChildren(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, pa
 	// that has no instance dump), so it yields an empty list rather than a 404.
 	switch direction {
 	case directionIncoming:
-		return refNodes(g, dt, g.Incoming(objID), directionIncoming), true
+		return refNodes(g, dt, g.IncomingN(objID, maxRefNodes), directionIncoming), true
 	case directionOutgoing:
-		return refNodes(g, dt, g.Outgoing(objID), directionOutgoing), true
+		return refNodes(g, dt, g.OutgoingN(objID, maxRefNodes), directionOutgoing), true
 	default:
 		return nil, false
 	}
 }
 
 // buildInspectorFields lists the object's object-typed instance fields (the only
-// field data the parser retains). Array index "fields" are omitted here — they
-// appear in the outgoing references panel instead.
+// field data the parser retains). Array elements and links that aren't fields
+// ("<class>") are omitted here — they appear in the outgoing references panel instead.
 func buildInspectorFields(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, objID uint64) []InspectorField {
 	out := []InspectorField{}
-	for _, e := range g.Outgoing(objID) {
-		if strings.HasPrefix(e.RefType, "[") {
+	for _, e := range g.OutgoingN(objID, maxRefNodes) {
+		if strings.HasPrefix(e.RefType, "[") || strings.HasPrefix(e.RefType, "<") {
 			continue
 		}
 		className := g.ClassName(e.TargetId)
@@ -132,10 +132,10 @@ func refNodes(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, edges []ty
 		var childCount int
 		var isRoot bool
 		if direction == directionIncoming {
-			childCount = len(g.Incoming(nodeID))
+			childCount = g.InDegree(nodeID)
 			isRoot = g.IsRoot(nodeID) // a GC root keeps this object alive
 		} else {
-			childCount = len(g.Outgoing(nodeID))
+			childCount = g.OutDegree(nodeID)
 		}
 
 		out = append(out, InspectorRefNode{
@@ -155,13 +155,13 @@ func refNodes(g *analysis.ReferenceGraph, dt *analysis.DominatorTree, edges []ty
 	return out
 }
 
-// edgeLabel renders a reference edge: array indices as "[i]", instance fields
-// with a leading dot.
+// edgeLabel renders a reference edge: array indices as "[i]", links that aren't
+// fields as "<class>", and fields with a leading dot.
 func edgeLabel(refType string) string {
 	if refType == "" {
 		return ""
 	}
-	if strings.HasPrefix(refType, "[") {
+	if strings.HasPrefix(refType, "[") || strings.HasPrefix(refType, "<") {
 		return refType
 	}
 	return "." + refType

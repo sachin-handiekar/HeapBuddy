@@ -68,15 +68,8 @@ func (dt *DominatorTree) build() {
 	//    edges don't retain and are skipped, which keeps a cache's Reference
 	//    objects from appearing to dominate every cached value.
 	isRoot := offheap.Alloc[bool](tmp, int(n))
-	for id := range g.roots {
-		if i, ok := g.nodeIndex(id); ok {
-			isRoot[i+1] = true
-		}
-	}
-	for _, id := range g.rootIDs {
-		if i, ok := g.nodeIndex(id); ok {
-			isRoot[i+1] = true
-		}
+	for _, i := range g.rootNodes() {
+		isRoot[i+1] = true
 	}
 	offheap.Parallel(int(gn), 1<<14, func(from, to int) {
 		for i := from; i < to; i++ {
@@ -100,26 +93,44 @@ func (dt *DominatorTree) build() {
 	parent[0] = -1
 	semi[0] = 0
 	dfnum := int32(1)
-	for r := int32(1); r < n; r++ {
-		if !isRoot[r] || semi[r] != -1 {
-			continue
+	visit := func(r int32) {
+		if semi[r] != -1 {
+			return
 		}
 		semi[r], vertexAt[dfnum], parent[r] = dfnum, r, 0
 		dfnum++
 		for v := r; v != 0; {
 			e := g.outOff[v-1] + int64(cursor[v])
-			if e == g.outOff[v] {
+			if e > g.outOff[v] {
 				v = parent[v]
 				continue
 			}
 			cursor[v]++
-			w := g.outNode[e] + 1
-			if w <= 0 || semi[w] != -1 || g.edgeWeakOut(e) {
+			var w int32
+			if e == g.outOff[v] { // after its fields, an object's class
+				w = g.classOf(v-1) + 1
+			} else if w = g.outNode[e] + 1; g.edgeWeakOut(e) {
+				continue
+			}
+			if w <= 0 || semi[w] != -1 {
 				continue
 			}
 			semi[w], vertexAt[dfnum], parent[w] = dfnum, w, v
 			dfnum++
 			v = w
+		}
+	}
+	for r := int32(1); r < n; r++ {
+		if isRoot[r] {
+			visit(r)
+		}
+	}
+	// A loader and its classes hold each other, so if what holds them is missing
+	// (a truncated dump) they are a cycle nothing leads to. Count them anyway.
+	for _, l := range g.classLoaders() {
+		if l >= 0 && semi[l+1] == -1 {
+			isRoot[l+1] = true
+			visit(l + 1)
 		}
 	}
 
@@ -139,17 +150,25 @@ func (dt *DominatorTree) build() {
 
 	for i := dfnum - 1; i >= 1; i-- {
 		w := vertexAt[i]
-		if isRoot[w] {
-			semi[w] = 0 // the virtual root is a predecessor
-		}
-		for e := g.inOff[w-1]; e < g.inOff[w]; e++ {
-			v := g.inSrc[e] + 1
-			if g.edgeWeakIn(e) || semi[v] == -1 {
-				continue // not a retaining edge, or an unreachable predecessor
+		pred := func(v int32) {
+			if semi[v] == -1 {
+				return // an unreachable predecessor
 			}
 			u := eval(v, ancestor, label, semi, &path)
 			if semi[u] < semi[w] {
 				semi[w] = semi[u]
+			}
+		}
+		if isRoot[w] {
+			semi[w] = 0 // the virtual root is a predecessor; none can beat it
+		} else {
+			for e := g.inOff[w-1]; e < g.inOff[w]; e++ {
+				if !g.edgeWeakIn(e) {
+					pred(g.inSrc[e] + 1)
+				}
+			}
+			for _, i := range g.instances(w - 1) {
+				pred(i + 1)
 			}
 		}
 		s := vertexAt[semi[w]]

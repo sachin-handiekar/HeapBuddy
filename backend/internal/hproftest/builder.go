@@ -30,6 +30,7 @@ type Field struct {
 type Builder struct {
 	IDSize int
 	Layout types.HeapLayout
+	Loader uint64 // defining class loader of the classes dumped from now on
 
 	top, heap []byte
 	names     map[string]uint64
@@ -41,6 +42,7 @@ type Builder struct {
 
 type class struct {
 	id     uint64
+	serial uint32
 	fields []Field // own, then inherited
 }
 
@@ -89,12 +91,13 @@ func (b *Builder) name(s string) uint64 {
 }
 
 // DeclareClass loads a class (slashed name) without dumping it yet. fields are
-// its own instance fields; super must already be declared, or be "".
+// its own instance fields; super must already be declared, or be "". Declaring a
+// name again makes it mean the new class, as when another loader defines it.
 func (b *Builder) DeclareClass(name, super string, fields ...Field) uint64 {
 	b.nextClass += 0x100
-	c := class{id: b.nextClass, fields: append(append([]Field{}, fields...), b.classes[super].fields...)}
+	c := class{id: b.nextClass, serial: uint32(b.nextClass >> 8), fields: append(append([]Field{}, fields...), b.classes[super].fields...)}
 	b.classes[name] = c
-	body := binary.BigEndian.AppendUint32(nil, 1)
+	body := binary.BigEndian.AppendUint32(nil, c.serial)
 	body = b.id(body, c.id)
 	body = binary.BigEndian.AppendUint32(body, 0)
 	b.Record(0x02, b.id(body, b.name(name)))
@@ -114,7 +117,8 @@ func (b *Builder) DumpClass(name, super string, statics ...Field) {
 	h := b.id(append(b.heap, 0x20), c.id)
 	h = binary.BigEndian.AppendUint32(h, 0)
 	h = b.id(h, b.classes[super].id)
-	for i := 0; i < 5; i++ {
+	h = b.id(h, b.Loader)
+	for i := 0; i < 4; i++ {
 		h = b.id(h, 0)
 	}
 	h = binary.BigEndian.AppendUint32(h, 0)
@@ -128,6 +132,32 @@ func (b *Builder) DumpClass(name, super string, statics ...Field) {
 		h = append(b.id(h, b.names[f.Name]), f.Type)
 	}
 	b.heap = h
+}
+
+// Frame writes a stack frame of a declared class and returns its id.
+func (b *Builder) Frame(className, method, source string, line int32) uint64 {
+	b.nextName++
+	id := b.nextName
+	rec := b.id(b.id(b.id(nil, id), b.name(method)), b.name("()V"))
+	if source == "" {
+		rec = b.id(rec, 0)
+	} else {
+		rec = b.id(rec, b.name(source))
+	}
+	rec = binary.BigEndian.AppendUint32(rec, b.classes[className].serial)
+	b.Record(0x04, binary.BigEndian.AppendUint32(rec, uint32(line)))
+	return id
+}
+
+// Trace writes a stack trace, innermost frame first.
+func (b *Builder) Trace(serial uint32, frames ...uint64) {
+	rec := binary.BigEndian.AppendUint32(nil, serial)
+	rec = binary.BigEndian.AppendUint32(rec, 0)
+	rec = binary.BigEndian.AppendUint32(rec, uint32(len(frames)))
+	for _, f := range frames {
+		rec = b.id(rec, f)
+	}
+	b.Record(0x05, rec)
 }
 
 // Class declares and dumps a class without statics.

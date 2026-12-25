@@ -4,6 +4,7 @@ import {
   getInspectorData,
   getInspectorRefChildren,
   getLargeHistogram,
+  mockClassLoaders,
   mockDelay,
   mockDominators,
   mockHistogram,
@@ -12,8 +13,10 @@ import {
   mockOqlExamples,
   mockReport,
   mockReportSummary,
+  mockThreads,
   mockWastedDetail,
   runMockOql,
+  type ClassLoadersView,
   type DomNode,
   type DominatorEntry,
   type HeapReport,
@@ -25,6 +28,7 @@ import {
   type LeakSuspectDetail,
   type OqlExample,
   type OqlResult,
+  type ThreadsView,
   type WastedDetail,
 } from "./mockData";
 
@@ -281,6 +285,12 @@ export const api = {
     ),
   getWastedDetail: (id: string) =>
     request<WastedDetail>(`/api/reports/${id}/wasted`, () => mockDelay(mockWastedDetail, 200)),
+  getThreads: (id: string) =>
+    request<ThreadsView>(`/api/reports/${id}/threads`, () => mockDelay(mockThreads, 200)),
+  getClassLoaders: (id: string) =>
+    request<ClassLoadersView>(`/api/reports/${id}/classloaders`, () =>
+      mockDelay(mockClassLoaders, 200),
+    ),
   getOqlExamples: () => mockOqlExamples as readonly OqlExample[],
   runOql: (id: string, query: string) =>
     request<OqlResult>(

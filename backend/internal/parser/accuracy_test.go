@@ -37,7 +37,7 @@ func TestSizesMatchObjectAddresses(t *testing.T) {
 	var all []obj
 	var total int64
 	for _, n := range stats.Heap.Nodes {
-		if n.Kind != heap.Static {
+		if n.Kind != heap.Static && n.Kind != heap.Extra {
 			all = append(all, obj{n.ID, n.Size})
 		}
 	}
@@ -146,8 +146,8 @@ func TestAndroidDump(t *testing.T) {
 	if stats.Layout != types.LayoutAndroid {
 		t.Errorf("layout = %+v, want Android", stats.Layout)
 	}
-	if stats.GCRootCount != 3 || len(stats.GCRoots) != 1 {
-		t.Errorf("roots = %d records / %v, want 3 records for one object", stats.GCRootCount, stats.GCRoots)
+	if stats.GCRootCount != 3 || len(stats.GCRoots) != 3 || stats.GCRoots[holder] != "interned string" {
+		t.Errorf("roots = %d records / %v, want 3 records for one object, and two system classes", stats.GCRootCount, stats.GCRoots)
 	}
 	h := stats.Heap
 	o := h.Find(holder)
@@ -181,7 +181,7 @@ func TestTruncatedDumpIsPartialAndSaysSo(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if n := len(stats.Heap.Nodes); n < 10 || n >= 20 {
+			if n := stats.ObjectCount; n < 10 || n >= 20 {
 				t.Errorf("%d objects, want the readable ones (10..19)", n)
 			}
 			if len(stats.Warnings) != 1 {
@@ -203,8 +203,8 @@ func TestDamagedSegmentIsContained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stats.Heap.Nodes) != 12 {
-		t.Errorf("%d objects, want 12", len(stats.Heap.Nodes))
+	if stats.ObjectCount != 12 {
+		t.Errorf("%d objects, want 12", stats.ObjectCount)
 	}
 	if len(stats.Warnings) != 1 {
 		t.Errorf("warnings = %q, want one", stats.Warnings)
@@ -220,8 +220,8 @@ func TestGzipDump(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stats.Heap.Nodes) != 10 || len(stats.Warnings) != 0 {
-		t.Errorf("%d objects, warnings %q", len(stats.Heap.Nodes), stats.Warnings)
+	if stats.ObjectCount != 10 || len(stats.Warnings) != 0 {
+		t.Errorf("%d objects, warnings %q", stats.ObjectCount, stats.Warnings)
 	}
 	if got := stats.CreationTime.UnixMilli(); got != hproftest.Timestamp {
 		t.Errorf("creation time = %d, want %d", got, int64(hproftest.Timestamp))

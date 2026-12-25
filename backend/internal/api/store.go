@@ -27,6 +27,9 @@ type Bundle struct {
 	Report HeapReport
 	Wasted *WastedDetail
 
+	Threads      *ThreadsView
+	ClassLoaders *ClassLoadersView
+
 	// Inputs retained so the interactive views can be built on demand.
 	dumpPath  string // the analyzed dump, kept until eviction (see cleanup)
 	cleanup   func() // removes dumpPath if the store owns it; nil otherwise

@@ -42,6 +42,8 @@ func (s *Server) apiHandler() http.Handler {
 	mux.HandleFunc("GET /api/reports/{id}/inspect", s.handleAPIInspect)
 	mux.HandleFunc("GET /api/reports/{id}/inspect/{parentId}/{direction}", s.handleAPIInspectChildren)
 	mux.HandleFunc("GET /api/reports/{id}/wasted", s.handleAPIWasted)
+	mux.HandleFunc("GET /api/reports/{id}/threads", s.handleAPIThreads)
+	mux.HandleFunc("GET /api/reports/{id}/classloaders", s.handleAPIClassLoaders)
 	mux.HandleFunc("POST /api/report/{id}/oql", s.handleAPIOQL)
 	return corsMiddleware(mux)
 }
@@ -324,6 +326,18 @@ func (s *Server) handleAPIDominatorChildren(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleAPILeaks(w http.ResponseWriter, r *http.Request) {
 	if b, ok := s.lookup(w, r); ok {
 		writeJSON(w, http.StatusOK, b.Report.LeakSuspects)
+	}
+}
+
+func (s *Server) handleAPIThreads(w http.ResponseWriter, r *http.Request) {
+	if b, ok := s.lookup(w, r); ok {
+		writeJSON(w, http.StatusOK, b.Threads)
+	}
+}
+
+func (s *Server) handleAPIClassLoaders(w http.ResponseWriter, r *http.Request) {
+	if b, ok := s.lookup(w, r); ok {
+		writeJSON(w, http.StatusOK, b.ClassLoaders)
 	}
 }
 

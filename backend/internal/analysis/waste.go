@@ -95,7 +95,7 @@ func (a *MemoryAnalyzer) AnalyzeDuplicateStrings() *types.DuplicateStringReport 
 	})
 
 	top := topList[types.DuplicateStringGroup]{compare: func(x, y *types.DuplicateStringGroup) int {
-		return cmp.Or(cmp.Compare(y.WastedBytes, x.WastedBytes), cmp.Compare(x.Value, y.Value))
+		return cmp.Or(cmp.Compare(y.WastedBytes, x.WastedBytes), cmp.Compare(x.Value, y.Value), cmp.Compare(x.Instances[0], y.Instances[0]))
 	}}
 	repeated := 0
 	var arrays []int32

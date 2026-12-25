@@ -50,24 +50,45 @@ func (a *MemoryAnalyzer) Dominators() *DominatorTree {
 	return a.dominators
 }
 
-// AnalyzeThreads lists the live threads by the memory only they keep alive.
+// AnalyzeThreads lists the live threads, with their stacks, by the memory only
+// they keep alive.
 func (a *MemoryAnalyzer) AnalyzeThreads() []types.ThreadInfo {
 	dt := a.Dominators()
 	g := a.graph()
 	out := make([]types.ThreadInfo, 0, len(a.heap.Threads))
-	for _, id := range a.heap.Threads {
-		if _, _, ok := g.Node(id); !ok {
+	locals := func(ids []uint64) []types.LocalVariable {
+		var out []types.LocalVariable
+		for _, id := range ids {
+			i, ok := g.nodeIndex(id)
+			if !ok {
+				continue
+			}
+			v := types.LocalVariable{ObjectId: id, ClassName: g.classNameAt(i), RetainedSize: dt.Retained(id)}
+			if g.kinds[i] == heap.Static {
+				v.ClassName = "java.lang.Class"
+			}
+			out = append(out, v)
+		}
+		sort.SliceStable(out, func(i, j int) bool { return out[i].RetainedSize > out[j].RetainedSize })
+		return out
+	}
+	for _, t := range a.heap.Threads {
+		if _, _, ok := g.Node(t.ID); !ok {
 			continue
 		}
-		info := types.ThreadInfo{ThreadId: id, ClassName: dt.ClassName(id), RetainedSize: dt.Retained(id)}
-		for _, ref := range g.Outgoing(id) {
-			if ref.RefType == "name" {
-				info.ThreadName, _ = g.StringValue(ref.TargetId)
-			}
+		info := types.ThreadInfo{
+			ThreadId: t.ID, ClassName: dt.ClassName(t.ID), RetainedSize: dt.Retained(t.ID), Locals: locals(t.Locals),
+		}
+		info.ThreadName, _ = g.StringValue(g.field(t.ID, "name"))
+		for i := range t.Frames {
+			f := &t.Frames[i]
+			info.Frames = append(info.Frames, types.StackFrame{
+				ClassName: f.ClassName, Method: f.Method, Source: f.Source, Line: int(f.Line), Locals: locals(f.Locals),
+			})
 		}
 		out = append(out, info)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].RetainedSize > out[j].RetainedSize })
+	sort.SliceStable(out, func(i, j int) bool { return out[i].RetainedSize > out[j].RetainedSize })
 	return out
 }
 

@@ -13,6 +13,8 @@ import {
   FileSearch,
   Layers,
   Loader2,
+  ListTree,
+  Package,
   PanelLeftClose,
   PanelLeftOpen,
   Recycle,
@@ -59,6 +61,8 @@ import {
 } from "@/components/report/ObjectInspector";
 import { LeakSuspects } from "@/components/report/LeakSuspects";
 import { OqlConsole } from "@/components/report/OqlConsole";
+import { ClassLoaders } from "@/components/report/ClassLoaders";
+import { Threads } from "@/components/report/Threads";
 import { WastedMemory } from "@/components/report/WastedMemory";
 
 export const Route = createFileRoute("/report/$id")({
@@ -77,6 +81,8 @@ type Section =
   | "dominator"
   | "histogram"
   | "wasted"
+  | "threads"
+  | "classloaders"
   | "inspector"
   | "oql";
 
@@ -86,6 +92,8 @@ const SECTIONS: { id: Section; label: string; icon: typeof Boxes }[] = [
   { id: "dominator", label: "Dominator Tree", icon: Boxes },
   { id: "histogram", label: "Class Histogram", icon: Database },
   { id: "wasted", label: "Duplicates & Wasted", icon: Recycle },
+  { id: "threads", label: "Threads", icon: ListTree },
+  { id: "classloaders", label: "Class Loaders", icon: Package },
   { id: "inspector", label: "Object Inspector", icon: FileSearch },
   { id: "oql", label: "OQL Console", icon: Terminal },
 ];
@@ -421,6 +429,12 @@ function SectionView({
   }
   if (section === "wasted") {
     return <WastedMemory reportId={reportId} />;
+  }
+  if (section === "threads") {
+    return <Threads reportId={reportId} onInspect={onInspect} />;
+  }
+  if (section === "classloaders") {
+    return <ClassLoaders reportId={reportId} onInspect={onInspect} />;
   }
   if (section === "oql") {
     if (loading) return <SectionLoading />;

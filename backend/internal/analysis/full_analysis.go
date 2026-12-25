@@ -22,7 +22,9 @@ func (a *MemoryAnalyzer) RunFullAnalysis() *types.FullAnalysisReport {
 	report.ArrayWaste = a.AnalyzeArrayWaste()
 	report.TopIssues = a.buildTopIssues(report) // after the per-category reports
 	report.Recommendations = a.GenerateRecommendations(report)
-	report.LeakSuspects = a.Dominators().LeakSuspects()
+	report.Threads = a.AnalyzeThreads()
+	report.ClassLoaders = a.AnalyzeClassLoaders()
+	report.LeakSuspects = a.Dominators().LeakSuspects(report.ClassLoaders)
 
 	retained := a.Dominators().RetainedByClass()
 	for i := range report.MemoryByClass.Entries {

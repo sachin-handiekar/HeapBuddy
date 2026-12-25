@@ -33,9 +33,9 @@ import (
 // at load; they are thousands of entries.
 
 const (
-	graphFileMagic  = "HBGC0003"         // HeapBuddy Graph Cache, format 3 (64-bit edge offsets)
+	graphFileMagic  = "HBGC0004"         // HeapBuddy Graph Cache, format 4 (instances per class)
 	graphFileEndian = 0x0123456789ABCDEF // written natively; mismatch = foreign file
-	graphHeaderSize = 8 + 9*8            // magic + endian + 8 counts
+	graphHeaderSize = 8 + 10*8           // magic + endian + 9 counts
 )
 
 // graphMapping owns the mmap backing a file-loaded graph. It is released by a
@@ -115,7 +115,7 @@ func (g *ReferenceGraph) writeTo(f *os.File) error {
 	for i, v := range []uint64{
 		uint64(len(g.ids)), uint64(len(g.outNode)), uint64(len(g.inSrc)),
 		uint64(len(g.classIDs)), uint64(len(rootIDs)), uint64(len(g.strNode)),
-		uint64(len(g.strBlob)), uint64(len(g.extern)),
+		uint64(len(g.strBlob)), uint64(len(g.extern)), uint64(len(g.instNode)),
 	} {
 		binary.NativeEndian.PutUint64(header[16+8*i:], v)
 	}
@@ -147,6 +147,9 @@ func (g *ReferenceGraph) writeTo(f *os.File) error {
 	writeSlice(e, g.strOff)
 	writeSlice(e, g.strLen)
 	writeSlice(e, g.strBlob)
+	writeSlice(e, g.classNode)
+	writeSlice(e, g.instOff)
+	writeSlice(e, g.instNode)
 	e.pad()
 	return e.err
 }
@@ -193,7 +196,7 @@ func decodeGraph(data []byte, path string) (*ReferenceGraph, error) {
 	if binary.NativeEndian.Uint64(data[8:]) != graphFileEndian {
 		return nil, fmt.Errorf("byte order mismatch (cache from another machine?)")
 	}
-	var counts [8]uint64
+	var counts [9]uint64
 	for i := range counts {
 		counts[i] = binary.NativeEndian.Uint64(data[16+8*i:])
 	}
@@ -206,7 +209,7 @@ func decodeGraph(data []byte, path string) (*ReferenceGraph, error) {
 		}
 	}
 	nNodes, nOut, nIn := counts[0], counts[1], counts[2]
-	nClasses, nRoots, nStrings, blobLen, nExtern := counts[3], counts[4], counts[5], counts[6], counts[7]
+	nClasses, nRoots, nStrings, blobLen, nExtern, nInst := counts[3], counts[4], counts[5], counts[6], counts[7], counts[8]
 
 	d := &graphDecoder{data: data, off: graphHeaderSize}
 	g := &ReferenceGraph{}
@@ -236,6 +239,9 @@ func decodeGraph(data []byte, path string) (*ReferenceGraph, error) {
 	g.strOff = viewSlice[int64](d, nStrings)
 	g.strLen = viewSlice[uint32](d, nStrings)
 	g.strBlob = viewSlice[byte](d, blobLen)
+	g.classNode = viewSlice[int32](d, nClasses)
+	g.instOff = viewSlice[int64](d, offLen(nClasses))
+	g.instNode = viewSlice[int32](d, nInst)
 	d.padCheck()
 	if d.err != nil {
 		return nil, d.err
@@ -324,6 +330,19 @@ func (g *ReferenceGraph) validate() error {
 	for _, k := range g.classRefKind {
 		if k > refKindFinal {
 			return fmt.Errorf("class ref-kind %d out of range", k)
+		}
+	}
+	if err := check("instOff", g.instOff, len(g.instNode), nil); err != nil {
+		return err
+	}
+	for _, i := range g.instNode {
+		if int(i) >= n || i < 0 {
+			return fmt.Errorf("instance %d out of range", i)
+		}
+	}
+	for _, i := range g.classNode {
+		if int(i) >= n || i < -1 {
+			return fmt.Errorf("class node %d out of range", i)
 		}
 	}
 	for i, off := range g.strOff {

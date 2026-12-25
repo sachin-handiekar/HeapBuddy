@@ -1,9 +1,11 @@
 package analysis
 
 import (
+	"fmt"
 	"math/rand"
 	"testing"
 
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/hproftest"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
@@ -11,12 +13,12 @@ import (
 // TestRetainedSizeMatchesDefinition compares retained sizes on random graphs
 // with their definition: what becomes unreachable when an object is removed.
 func TestRetainedSizeMatchesDefinition(t *testing.T) {
-	for seed := int64(0); seed < 300; seed++ {
+	for seed := int64(0); seed < 1000; seed++ {
 		rng := rand.New(rand.NewSource(seed))
 		n := 2 + rng.Intn(30)
 		h := &hproftest.Heap{
 			Objects: map[uint64]*hproftest.HeapObject{},
-			GCRoots: map[uint64]string{},
+			GCRoots: map[uint64]string{}, StaticHolders: map[uint64]*hproftest.HeapObject{},
 			Classes: map[uint64]types.ClassInfo{100: {ClassName: "N"}},
 		}
 		hasHolder := make([]bool, n+1)
@@ -32,31 +34,74 @@ func TestRetainedSizeMatchesDefinition(t *testing.T) {
 				h.GCRoots[uint64(i)] = "thread"
 			}
 		}
-		reachable := func(removed uint64) (total int64) {
-			seen := map[uint64]bool{removed: true}
+		// Some objects belong to classes that are nodes too, and are held by them,
+		// by statics, or as class loaders.
+		for c := uint64(1000); c < 1003; c++ {
+			var refs []types.Reference
+			for _, label := range []string{"static", heap.LabelLoader}[:rng.Intn(3)] {
+				target := 1 + rng.Intn(n)
+				refs = append(refs, types.Reference{SourceId: c, TargetId: uint64(target), RefType: label})
+				hasHolder[target] = true
+			}
+			h.Classes[c] = types.ClassInfo{ClassName: fmt.Sprint("C", c)}
+			h.StaticHolders[c] = &hproftest.HeapObject{ObjectId: c, ClassId: c, References: refs}
+		}
+		usesClass := map[uint64]bool{}
+		for i := uint64(1); i <= uint64(n); i++ {
+			if rng.Intn(3) == 0 {
+				h.Objects[i].ClassId = 1000 + uint64(rng.Intn(3))
+				usesClass[h.Objects[i].ClassId] = true
+			}
+		}
+		var roots []uint64
+		reachable := func(removed uint64) (seen map[uint64]bool, total int64) {
+			seen = map[uint64]bool{removed: true}
 			var visit func(uint64)
 			visit = func(id uint64) {
 				if seen[id] {
 					return
 				}
 				seen[id] = true
-				total += h.Objects[id].Size
-				for _, r := range h.Objects[id].References {
+				o := h.Objects[id]
+				if o == nil {
+					o = h.StaticHolders[id]
+				} else if o.ClassId >= 1000 {
+					visit(o.ClassId)
+				}
+				total += o.Size
+				for _, r := range o.References {
 					visit(r.TargetId)
 				}
 			}
-			for i := uint64(1); i <= uint64(n); i++ {
-				if _, root := h.GCRoots[i]; root || !hasHolder[i] {
-					visit(i)
+			for _, id := range roots {
+				visit(id)
+			}
+			return seen, total
+		}
+		for i := uint64(1); i <= uint64(n); i++ {
+			if _, root := h.GCRoots[i]; root || !hasHolder[i] {
+				roots = append(roots, i)
+			}
+		}
+		for c := uint64(1000); c < 1003; c++ {
+			if !usesClass[c] {
+				roots = append(roots, c)
+			}
+		}
+		// Loaders that nothing else leads to count as roots.
+		for c := uint64(1000); c < 1003; c++ {
+			for _, r := range h.StaticHolders[c].References {
+				if seen, _ := reachable(0); r.RefType == heap.LabelLoader && !seen[r.TargetId] {
+					roots = append(roots, r.TargetId)
 				}
 			}
-			return total
 		}
 
 		dt := NewDominatorTree(NewReferenceGraph(h.Build()), 1)
-		all := reachable(0)
+		_, all := reachable(0)
 		for i := uint64(1); i <= uint64(n); i++ {
-			if got, want := dt.Retained(i), all-reachable(i); got != want {
+			_, without := reachable(i)
+			if got, want := dt.Retained(i), all-without; got != want {
 				t.Fatalf("seed %d: Retained(%d) = %d, want %d", seed, i, got, want)
 			}
 		}

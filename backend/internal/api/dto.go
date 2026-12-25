@@ -63,6 +63,8 @@ type GcRootStep struct {
 	ClassName string `json:"className"`
 	Kind      string `json:"kind"`
 	Detail    string `json:"detail,omitempty"`
+	// IdentityHash identifies the object, or the class if the step is one.
+	IdentityHash string `json:"identityHash,omitempty"`
 }
 
 // LeakSuspectDetail is the expanded leak card shown on the Leak Suspects tab.
@@ -75,6 +77,70 @@ type LeakSuspectDetail struct {
 	IdentityHash      string       `json:"identityHash"`
 	RootChain         []GcRootStep `json:"rootChain"`
 	Recommendation    string       `json:"recommendation"`
+}
+
+// LocalVariable is an object that a thread's stack refers to.
+type LocalVariable struct {
+	ID            string `json:"id"`
+	ClassName     string `json:"className"`
+	RetainedBytes int64  `json:"retainedBytes"`
+}
+
+// StackFrame is one frame of a thread's stack. Line is <= 0 if there is no line
+// number: -1 unknown, -2 compiled method, -3 native method.
+type StackFrame struct {
+	ClassName string          `json:"className"`
+	Method    string          `json:"method"`
+	Source    string          `json:"source"`
+	Line      int             `json:"line"`
+	Locals    []LocalVariable `json:"locals"`
+}
+
+// ThreadEntry is a live thread; its frames are listed innermost first. Locals are
+// references of its stack that belong to no known frame.
+type ThreadEntry struct {
+	ID            string          `json:"id"`
+	Name          string          `json:"name"`
+	ClassName     string          `json:"className"`
+	RetainedBytes int64           `json:"retainedBytes"`
+	PercentOfHeap float64         `json:"percentOfHeap"`
+	Frames        []StackFrame    `json:"frames"`
+	Locals        []LocalVariable `json:"locals"`
+}
+
+// ThreadsView is the response of GET /api/reports/:id/threads: the threads that
+// retain the most, and how many there are.
+type ThreadsView struct {
+	Total   int           `json:"total"`
+	Threads []ThreadEntry `json:"threads"`
+}
+
+// ClassLoaderEntry is a class loader that has defined classes. Leak is why it
+// looks leaked ("stopped", "duplicate"), or ""; if set, Path is the reference
+// chain from a GC root that keeps it loaded.
+type ClassLoaderEntry struct {
+	ID               string       `json:"id"` // "" for the bootstrap loader
+	ClassName        string       `json:"className"`
+	Name             string       `json:"name"`
+	ParentID         string       `json:"parentId"`
+	Classes          int          `json:"classes"`
+	Instances        int64        `json:"instances"`
+	InstanceBytes    int64        `json:"instanceBytes"`
+	RetainedBytes    int64        `json:"retainedBytes"`
+	PercentOfHeap    float64      `json:"percentOfHeap"`
+	DuplicateClasses int          `json:"duplicateClasses"`
+	Siblings         int          `json:"siblings"`
+	State            string       `json:"state"`
+	Leak             string       `json:"leak"`
+	Path             []GcRootStep `json:"path"`
+}
+
+// ClassLoadersView is the response of GET /api/reports/:id/classloaders. Loaders
+// that look leaked come first, then by retained size.
+type ClassLoadersView struct {
+	Total   int                `json:"total"`
+	Leaked  int                `json:"leaked"`
+	Loaders []ClassLoaderEntry `json:"loaders"`
 }
 
 // Features advertises which report sections the backend can actually serve, so

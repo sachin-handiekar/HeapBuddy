@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sachin-handiekar/HeapBuddy/internal/analysis"
+	"github.com/sachin-handiekar/HeapBuddy/internal/heap"
 	"github.com/sachin-handiekar/HeapBuddy/internal/parser"
 	"github.com/sachin-handiekar/HeapBuddy/internal/types"
 )
@@ -65,8 +66,12 @@ func BuildBundle(filename string, sizeBytes int64, dumpPath string, cleanup func
 
 	// CreatedAt is stamped by Store.Put at insertion time.
 	return &Bundle{
-		Report:    heapReport,
-		Wasted:    buildWastedDetail(report),
+		Report: heapReport,
+		Wasted: buildWastedDetail(report),
+
+		Threads:      buildThreads(report.Threads, summary.HeapUsedBytes),
+		ClassLoaders: buildClassLoaders(report.ClassLoaders, summary.HeapUsedBytes),
+
 		dumpPath:  dumpPath,
 		cleanup:   cleanup,
 		debug:     debug,
@@ -172,6 +177,8 @@ func buildLeakSuspects(suspects []types.LeakSuspect) []LeakSuspect {
 		short := shortClassName(s.ClassName)
 		var who string
 		switch {
+		case s.IsLoader:
+			who = "A leaked class loader, " + short + ","
 		case s.IsClass:
 			who = "Static fields of " + short
 		case s.Count > 1:
@@ -199,6 +206,8 @@ func buildLeakSuspects(suspects []types.LeakSuspect) []LeakSuspect {
 func describeSuspect(s types.LeakSuspect) string {
 	acc := shortClassName(s.AccumulationClass)
 	switch {
+	case s.IsLoader:
+		return "It belongs to an application that was probably stopped or redeployed, yet something still refers to it. All classes and static data of that application stay in memory with it."
 	case s.Count > 1:
 		return "No single instance stands out; together they keep this memory alive. Check whether this many should exist."
 	case s.AccumulationID == s.ObjectID:
@@ -215,20 +224,29 @@ func buildLeakDetails(suspects []types.LeakSuspect, graph *analysis.ReferenceGra
 	rows := buildLeakSuspects(suspects)
 	out := make([]LeakSuspectDetail, 0, len(suspects))
 	for i, s := range suspects {
-		out = append(out, LeakSuspectDetail{
+		detail := LeakSuspectDetail{
 			LeakSuspect:       rows[i],
 			Problem:           rows[i].Description,
 			AccumulationPoint: s.AccumulationClass,
 			IdentityHash:      hexID(s.AccumulationID),
-			RootChain:         toGcRootSteps(graph.RetentionChain(s.AccumulationID, maxChainDepth, maxChainNodes)),
 			Recommendation:    recommendFor(s),
-		})
+		}
+		if s.IsLoader { // the question is why the loader itself is alive
+			detail.IdentityHash = hexID(s.ObjectID)
+			detail.AccumulationPoint = s.ClassName
+			detail.RootChain = toGcRootSteps(s.Path)
+		} else {
+			detail.RootChain = toGcRootSteps(graph.RetentionChain(s.AccumulationID, maxChainDepth, maxChainNodes))
+		}
+		out = append(out, detail)
 	}
 	return out
 }
 
 func recommendFor(s types.LeakSuspect) string {
 	switch {
+	case s.IsLoader:
+		return "The first step of the chain outside the application is what to fix. Common causes: a ThreadLocal not removed from a pooled thread, a thread the application started and didn't stop, or a JDBC driver, logger or shutdown hook it registered and didn't deregister."
 	case s.IsClass:
 		return "Static fields live as long as their class. If this is a cache, bound its size or expire entries; if it is a registry, make sure entries are removed."
 	case s.Count > 1:
@@ -244,22 +262,14 @@ func recommendFor(s types.LeakSuspect) string {
 func toGcRootSteps(steps []analysis.ChainStep) []GcRootStep {
 	out := make([]GcRootStep, 0, len(steps))
 	for i, st := range steps {
-		step := GcRootStep{ClassName: st.ClassName}
+		step := GcRootStep{ClassName: st.ClassName, IdentityHash: hexID(st.ObjectID)}
 
-		// The edge into this node is the previous node's holding field. Array
-		// indices look like "[12]"; instance fields are shown with a dot.
+		// The edge into this node is the previous node's holding field.
 		var incoming string
 		if i > 0 {
 			incoming = steps[i-1].Field
 		}
-		isArrayElem := strings.HasPrefix(incoming, "[")
-		if incoming != "" {
-			if isArrayElem {
-				step.Detail = incoming
-			} else {
-				step.Detail = "." + incoming
-			}
-		}
+		step.Detail = edgeLabel(incoming)
 
 		switch {
 		case i == 0 && st.IsRoot:
@@ -268,7 +278,19 @@ func toGcRootSteps(steps []analysis.ChainStep) []GcRootStep {
 			if st.RootType != "" {
 				step.Label = "GC root: " + st.RootType
 			}
-		case isArrayElem:
+		case strings.HasPrefix(incoming, "<local"):
+			step.Kind = "thread-local"
+			step.Label = "Local variable"
+		case incoming == heap.LabelClass:
+			step.Kind = "object"
+			step.Label = "Its class"
+		case incoming == heap.LabelLoader:
+			step.Kind = "object"
+			step.Label = "Its class loader"
+		case i > 0 && steps[i-1].IsClass && !strings.HasPrefix(incoming, "<"):
+			step.Kind = "static"
+			step.Label = "Static field"
+		case strings.HasPrefix(incoming, "["):
 			step.Kind = "array-element"
 			step.Label = "Array element"
 		default:

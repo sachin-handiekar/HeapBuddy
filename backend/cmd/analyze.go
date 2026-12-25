@@ -15,14 +15,15 @@ import (
 )
 
 var (
-	analyzeCollections bool
-	analyzeThreads     bool
-	maxChainLength     int
-	debug              bool
-	generateJSON       bool
-	maxClasses         int
-	maxDuplicates      int
-	analyzeTempDir     string
+	analyzeCollections  bool
+	analyzeThreads      bool
+	analyzeClassLoaders bool
+	maxChainLength      int
+	debug               bool
+	generateJSON        bool
+	maxClasses          int
+	maxDuplicates       int
+	analyzeTempDir      string
 )
 
 // logf writes progress/diagnostic messages to stderr so that stdout carries
@@ -314,12 +315,19 @@ Example:
 			printCollectionWaste(fullReport.CollectionWaste)
 		}
 		if analyzeThreads {
-			fmt.Printf("\n═══════════════════════════════════════════════════════════════════\n")
-			fmt.Printf("  THREADS (by retained size)\n")
-			fmt.Printf("═══════════════════════════════════════════════════════════════════\n")
-			for _, t := range analyzer.AnalyzeThreads() {
-				fmt.Printf("  %-50s %12s  %s @0x%x\n", fmt.Sprintf("%q", t.ThreadName), formatBytes(t.RetainedSize), t.ClassName, t.ThreadId)
+			printThreads(fullReport.Threads)
+		}
+		leaked := 0
+		for _, l := range fullReport.ClassLoaders {
+			if l.Leak != "" {
+				leaked++
 			}
+		}
+		if leaked > 0 && !analyzeClassLoaders {
+			fmt.Printf("\n  %d class loaders look leaked; see --analyze-classloaders.\n", leaked)
+		}
+		if analyzeClassLoaders {
+			printClassLoaders(fullReport.ClassLoaders)
 		}
 
 		return nil
@@ -330,7 +338,8 @@ func init() {
 	rootCmd.AddCommand(analyzeCmd)
 
 	analyzeCmd.Flags().BoolVar(&analyzeCollections, "analyze-collections", false, "List the collections that waste the most memory")
-	analyzeCmd.Flags().BoolVar(&analyzeThreads, "analyze-threads", false, "List threads by retained size")
+	analyzeCmd.Flags().BoolVar(&analyzeThreads, "analyze-threads", false, "List threads by retained size, with their stacks and local variables")
+	analyzeCmd.Flags().BoolVar(&analyzeClassLoaders, "analyze-classloaders", false, "List class loaders by retained size")
 	analyzeCmd.Flags().IntVar(&maxChainLength, "max-chain", 25, "Maximum length of the reference chains shown for leak suspects")
 	analyzeCmd.Flags().BoolVar(&debug, "debug", false, "Enable debug logging")
 	analyzeCmd.Flags().BoolVar(&generateJSON, "json", false, "Output analysis results as JSON")
@@ -360,27 +369,113 @@ func printLeakSuspects(suspects []types.LeakSuspect, analyzer *analysis.MemoryAn
 	for i, s := range suspects {
 		who := s.ClassName
 		switch {
+		case s.IsLoader:
+			who = "leaked class loader " + who
 		case s.IsClass:
 			who = "static fields of " + who
 		case s.Count > 1:
 			who = fmt.Sprintf("%d x %s", s.Count, who)
 		}
 		fmt.Printf("  %d. %s retains %s (%.1f%% of heap)\n", i+1, who, formatBytes(s.RetainedBytes), s.Percent)
+		if s.IsLoader {
+			printChain(s.Path)
+			continue
+		}
 		if s.AccumulationID != s.ObjectID {
 			fmt.Printf("     accumulates in %s @0x%x (%s, %d direct children)\n",
 				s.AccumulationClass, s.AccumulationID, formatBytes(s.AccumulationRetained), s.AccumulationChildren)
 		}
-		for _, step := range analyzer.Graph().RetentionChain(s.AccumulationID, maxChainLength, 50000) {
-			note := ""
-			if step.RootType != "" {
-				note = " (GC root: " + step.RootType + ")"
-			}
-			field := step.Field
-			if field != "" && !strings.HasPrefix(field, "[") {
-				field = "." + field
-			}
-			fmt.Printf("       %s%s%s\n", step.ClassName, field, note)
+		printChain(analyzer.Graph().RetentionChain(s.AccumulationID, maxChainLength, 50000))
+	}
+}
+
+// printChain prints a reference chain, GC root first.
+func printChain(steps []types.ChainStep) {
+	for _, step := range steps {
+		note := ""
+		if step.RootType != "" {
+			note = " (GC root: " + step.RootType + ")"
 		}
+		field := step.Field
+		switch {
+		case strings.HasPrefix(field, "<"):
+			field = " " + field
+		case field != "" && !strings.HasPrefix(field, "["):
+			field = "." + field
+		}
+		kind := ""
+		if step.IsClass {
+			kind = "class "
+		}
+		fmt.Printf("       %s%s%s%s\n", kind, step.ClassName, field, note)
+	}
+}
+
+func printHeading(title string) {
+	line := strings.Repeat("═", 67)
+	fmt.Printf("\n%s\n  %s\n%s\n", line, title, line)
+}
+
+func printThreads(threads []types.ThreadInfo) {
+	const maxLocals = 5
+	printHeading("THREADS (by retained size)")
+	locals := func(vars []types.LocalVariable) {
+		for i, v := range vars {
+			if i == maxLocals {
+				fmt.Printf("            ... and %d more locals\n", len(vars)-i)
+				break
+			}
+			fmt.Printf("          - %s @0x%x (%s)\n", v.ClassName, v.ObjectId, formatBytes(v.RetainedSize))
+		}
+	}
+	for _, t := range threads {
+		fmt.Printf("  %q retains %s  %s @0x%x\n", t.ThreadName, formatBytes(t.RetainedSize), t.ClassName, t.ThreadId)
+		for _, f := range t.Frames {
+			where := f.Source
+			switch {
+			case f.Line == -3:
+				where = "Native Method"
+			case where == "":
+				where = "Unknown Source"
+			case f.Line > 0:
+				where = fmt.Sprintf("%s:%d", where, f.Line)
+			}
+			fmt.Printf("      at %s.%s(%s)\n", f.ClassName, f.Method, where)
+			locals(f.Locals)
+		}
+		locals(t.Locals)
+	}
+}
+
+func printClassLoaders(loaders []types.ClassLoaderInfo) {
+	const maxRows = 30
+	printHeading("CLASS LOADERS (by retained size)")
+	fmt.Printf("  %-52s %8s %11s %11s\n", "Class loader", "Classes", "Instances", "Retained")
+	fmt.Printf("  %s\n", strings.Repeat("─", 85))
+	for i, l := range loaders {
+		if i >= maxRows && l.Leak == "" {
+			continue // leaked ones are always listed
+		}
+		name := l.ClassName
+		if l.Name != "" {
+			name += " \"" + l.Name + "\""
+		}
+		retained := formatBytes(l.RetainedSize)
+		if l.ObjectId == 0 {
+			retained = "-" // never unloaded
+		}
+		fmt.Printf("  %-52s %8d %11d %11s\n", name, l.ClassCount, l.InstanceCount, retained)
+		switch l.Leak {
+		case "stopped":
+			fmt.Printf("     LEAK: its web application is %s, but it is still referenced:\n", l.State)
+			printChain(l.Path)
+		case "duplicate":
+			fmt.Printf("     POSSIBLE LEAK: %d of its classes were loaded again by another such loader. It is referenced by:\n", l.DuplicateClasses)
+			printChain(l.Path)
+		}
+	}
+	if len(loaders) > maxRows {
+		fmt.Printf("  %d class loaders in total\n", len(loaders))
 	}
 }
 

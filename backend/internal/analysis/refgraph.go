@@ -3,6 +3,7 @@ package analysis
 import (
 	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -73,6 +74,12 @@ type ReferenceGraph struct {
 
 	labels []string // field names
 
+	// Every object also references its class. Rather than as an edge each, this
+	// is kept per class: the class's own node, and the nodes of its instances.
+	classNode []int32 // class-table index -> node index, or -1
+	instOff   []int64 // class-table index -> [start,end) into instNode
+	instNode  []int32 // ascending node indices per class
+
 	// Values of the java.lang.String nodes. Strings sharing a backing array share
 	// its content.
 	strNode []int32  // ascending node indices
@@ -139,6 +146,7 @@ func NewReferenceGraph(h *heap.Heap) *ReferenceGraph {
 	g.buildStrings(h)
 	h.Release()
 	g.buildIncoming()
+	g.buildInstances()
 	g.buildLargest()
 	done = true
 	return g
@@ -454,6 +462,53 @@ func (g *ReferenceGraph) buildIncoming() {
 	g.inOff = off[:n+1]
 }
 
+// buildInstances groups the nodes by class.
+func (g *ReferenceGraph) buildInstances() {
+	g.classNode = make([]int32, len(g.classIDs))
+	for c, id := range g.classIDs {
+		g.classNode[c] = -1
+		if i, ok := g.nodeIndex(id); ok && g.kinds[i] == heap.Static {
+			g.classNode[c] = i
+		}
+	}
+	off := make([]int64, len(g.classIDs)+2) // as in buildIncoming
+	for i, c := range g.classIdx {
+		if g.kinds[i] != heap.Static {
+			off[c+2]++
+		}
+	}
+	for c := 1; c < len(off); c++ {
+		off[c] += off[c-1]
+	}
+	g.instNode = offheap.Alloc[int32](g.arena, int(off[len(off)-1]))
+	for i, c := range g.classIdx {
+		if g.kinds[i] != heap.Static {
+			g.instNode[off[c+1]] = int32(i)
+			off[c+1]++
+		}
+	}
+	g.instOff = off[:len(g.classIDs)+1]
+}
+
+// classOf returns the node of an object's class, or -1 if there is none or the
+// node is itself a class.
+func (g *ReferenceGraph) classOf(i int32) int32 {
+	if g.kinds[i] == heap.Static {
+		return -1
+	}
+	return g.classNode[g.classIdx[i]]
+}
+
+// instances returns the nodes of a class node's instances, or nil for any other
+// node.
+func (g *ReferenceGraph) instances(i int32) []int32 {
+	if g.kinds[i] != heap.Static || g.classNode[g.classIdx[i]] != i {
+		return nil
+	}
+	c := g.classIdx[i]
+	return g.instNode[g.instOff[c]:g.instOff[c+1]]
+}
+
 // bitsetWords is the []uint64 length needed for n bits.
 func bitsetWords(n int) int { return (n + 63) / 64 }
 
@@ -474,7 +529,7 @@ func (g *ReferenceGraph) stronglyHeld(i int32) bool {
 			return true
 		}
 	}
-	return false
+	return len(g.instances(i)) > 0
 }
 
 // buildLargest records, per class, the largest instance (by shallow size,
@@ -515,21 +570,48 @@ func (g *ReferenceGraph) nodeIndex(id uint64) (int32, bool) {
 
 // Incoming returns the edges that point at id (its holders).
 func (g *ReferenceGraph) Incoming(id uint64) []types.Reference {
+	return g.IncomingN(id, math.MaxInt)
+}
+
+// InDegree is the length of Incoming.
+func (g *ReferenceGraph) InDegree(id uint64) int {
 	i, ok := g.nodeIndex(id)
 	if !ok {
+		return 0
+	}
+	return int(g.inOff[i+1]-g.inOff[i]) + len(g.instances(i))
+}
+
+// OutDegree is the length of Outgoing.
+func (g *ReferenceGraph) OutDegree(id uint64) int {
+	i, ok := g.nodeIndex(id)
+	if !ok {
+		return 0
+	}
+	n := int(g.outOff[i+1] - g.outOff[i])
+	if g.classOf(i) >= 0 {
+		n++
+	}
+	return n
+}
+
+// IncomingN returns the first max edges of Incoming.
+func (g *ReferenceGraph) IncomingN(id uint64, max int) []types.Reference {
+	n := min(g.InDegree(id), max)
+	if n <= 0 {
 		return nil
 	}
-	lo, hi := g.inOff[i], g.inOff[i+1]
-	if lo == hi {
-		return nil
-	}
-	out := make([]types.Reference, 0, hi-lo)
-	for e := lo; e < hi; e++ {
+	i, _ := g.nodeIndex(id)
+	out := make([]types.Reference, 0, n)
+	for e := g.inOff[i]; e < g.inOff[i+1] && len(out) < n; e++ {
 		out = append(out, types.Reference{
 			SourceId: g.ids[g.inSrc[e]],
 			TargetId: id,
 			RefType:  heap.Label(g.labels, g.inLabel[e]),
 		})
+	}
+	for _, src := range g.instances(i)[:n-len(out)] {
+		out = append(out, types.Reference{SourceId: g.ids[src], TargetId: id, RefType: heap.LabelClass})
 	}
 	return out
 }
@@ -565,23 +647,26 @@ func searchU64(s []uint64, v uint64) (int, bool) {
 }
 
 // Outgoing returns the edges from id to the objects it references (including
-// array->element edges when id is an object array).
-func (g *ReferenceGraph) Outgoing(id uint64) []types.Reference {
-	i, ok := g.nodeIndex(id)
-	if !ok {
+// array->element edges when id is an object array), and last to its class.
+func (g *ReferenceGraph) Outgoing(id uint64) []types.Reference { return g.OutgoingN(id, math.MaxInt) }
+
+// OutgoingN returns the first max edges of Outgoing.
+func (g *ReferenceGraph) OutgoingN(id uint64, max int) []types.Reference {
+	n := min(g.OutDegree(id), max)
+	if n <= 0 {
 		return nil
 	}
-	lo, hi := g.outOff[i], g.outOff[i+1]
-	if lo == hi {
-		return nil
-	}
-	out := make([]types.Reference, 0, hi-lo)
-	for e := lo; e < hi; e++ {
+	i, _ := g.nodeIndex(id)
+	out := make([]types.Reference, 0, n)
+	for e := g.outOff[i]; e < g.outOff[i+1] && len(out) < n; e++ {
 		out = append(out, types.Reference{
 			SourceId: id,
 			TargetId: g.targetID(e),
 			RefType:  heap.Label(g.labels, g.outLabel[e]),
 		})
+	}
+	if len(out) < n {
+		out = append(out, types.Reference{SourceId: id, TargetId: g.ids[g.classOf(i)], RefType: heap.LabelClass})
 	}
 	return out
 }
@@ -621,12 +706,19 @@ func (g *ReferenceGraph) InstanceCount(classID uint64) int { return g.instCount[
 // class name equals className. Matching by name catches classes loaded under
 // multiple class loaders.
 func (g *ReferenceGraph) InstancesOf(className string) []uint64 {
-	want := g.classesNamed(normalizeName(className))
 	var out []uint64
-	for i, id := range g.ids {
-		if g.kinds[i] != heap.Static && want[g.classIdx[i]] {
-			out = append(out, id)
+	classes := 0
+	for c, match := range g.classesNamed(normalizeName(className)) {
+		if !match || g.instOff[c] == g.instOff[c+1] {
+			continue
 		}
+		classes++
+		for _, i := range g.instNode[g.instOff[c]:g.instOff[c+1]] {
+			out = append(out, g.ids[i])
+		}
+	}
+	if classes > 1 {
+		slices.Sort(out)
 	}
 	return out
 }
@@ -681,23 +773,17 @@ func (g *ReferenceGraph) classNameAt(i int32) string {
 	return "unknown"
 }
 
-// ChainStep is one node in a retention chain, ordered root -> leaf. Field is the
-// instance field by which this node holds the next (child) step; it is empty for
-// the leaf. IsRoot marks the top of the chain (a node with no incoming edges, or
-// the highest node reached before the search bounds were hit).
-type ChainStep struct {
-	ObjectID  uint64
-	ClassName string // dotted (java.lang.String)
-	Field     string
-	IsRoot    bool
-	RootType  string // GC-root type label when IsRoot and it is a tagged root; else ""
-}
+// ChainStep is one node in a retention chain, ordered root -> leaf.
+type ChainStep = types.ChainStep
 
 // RetentionChain walks incoming references from objID up to a terminal (an object
 // nothing points at) via shortest path, and returns the chain ordered root ->
 // leaf. maxDepth/maxNodes bound the breadth-first search; when they are hit, the
 // highest reached node becomes a best-effort root. Returns nil if objID is not in
 // the heap.
+//
+// The chain ends at a class: a static field explains itself, and why the class is
+// loaded is a matter of its class loader (see pathsFromRoots).
 func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []ChainStep {
 	start, ok := g.nodeIndex(objID)
 	if !ok {
@@ -725,7 +811,7 @@ func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []
 			// (a de-facto root — a soft/weak/phantom referent edge doesn't
 			// retain, so it neither continues a chain nor blocks a terminal).
 			// Real roots take precedence so chains anchor at them.
-			if g.IsRoot(g.ids[node]) || !g.stronglyHeld(node) {
+			if g.IsRoot(g.ids[node]) || g.kinds[node] == heap.Static || !g.stronglyHeld(node) {
 				terminal, found = node, true
 				break
 			}
@@ -734,7 +820,7 @@ func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []
 					continue
 				}
 				src := g.inSrc[e]
-				if visited[src] {
+				if visited[src] || g.inLabel[e] >= 0 && isClassLink(g.labels[g.inLabel[e]]) {
 					continue
 				}
 				visited[src] = true
@@ -760,6 +846,7 @@ func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []
 		step := ChainStep{
 			ObjectID:  g.ids[cur],
 			ClassName: g.classNameAt(cur),
+			IsClass:   g.kinds[cur] == heap.Static,
 			Field:     l.field, // "" when this node is the leaf (no child link)
 			IsRoot:    cur == terminal,
 		}
@@ -773,6 +860,103 @@ func (g *ReferenceGraph) RetentionChain(objID uint64, maxDepth, maxNodes int) []
 		cur = l.child
 	}
 	return chain
+}
+
+// isClassLink tells whether an edge label is one by which a class holds what
+// defines it, as opposed to a static field.
+func isClassLink(label string) bool {
+	switch label {
+	case heap.LabelLoader, heap.LabelSuperclass, heap.LabelSigners, heap.LabelProtectionDomain:
+		return true
+	}
+	return false
+}
+
+// rootNodes returns the nodes of the GC roots, in ascending order.
+func (g *ReferenceGraph) rootNodes() []int32 {
+	var out []int32
+	add := func(id uint64) {
+		if i, ok := g.nodeIndex(id); ok {
+			out = append(out, i)
+		}
+	}
+	for id := range g.roots {
+		add(id)
+	}
+	for _, id := range g.rootIDs {
+		add(id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// pathsFromRoots finds a shortest chain of strong references from a GC root to
+// each target, through classes and class loaders as well. Unlike RetentionChain
+// it searches from the roots, which costs a pass over the heap but always finds
+// the path if there is one. The result is parallel to targets; nil means that a
+// target is unreachable.
+func (g *ReferenceGraph) pathsFromRoots(targets []int32) [][]ChainStep {
+	paths := make([][]ChainStep, len(targets))
+	missing := make(map[int32]bool, len(targets))
+	for _, t := range targets {
+		missing[t] = true
+	}
+	tmp := g.arena.Scope()
+	defer tmp.Close()
+	const isRoot = 1
+	from := offheap.Alloc[int32](tmp, len(g.ids)) // 0: not reached, isRoot, or 2 + the holder
+	queue := offheap.Alloc[int32](tmp, len(g.ids))
+	n := 0
+	reach := func(i, state int32) {
+		if from[i] == 0 {
+			from[i] = state
+			queue[n] = i
+			n++
+			delete(missing, i)
+		}
+	}
+	for _, i := range g.rootNodes() {
+		reach(i, isRoot)
+	}
+	for head := 0; head < n && len(missing) > 0; head++ {
+		i := queue[head]
+		for e := g.outOff[i]; e < g.outOff[i+1]; e++ {
+			if j := g.outNode[e]; j >= 0 && !g.edgeWeakOut(e) {
+				reach(j, i+2)
+			}
+		}
+		if c := g.classOf(i); c >= 0 {
+			reach(c, i+2)
+		}
+	}
+
+	for k, t := range targets {
+		if from[t] == 0 {
+			continue
+		}
+		var path []ChainStep
+		for i, child := t, int32(-1); ; i, child = from[i]-2, i {
+			step := ChainStep{ObjectID: g.ids[i], ClassName: g.classNameAt(i), IsClass: g.kinds[i] == heap.Static}
+			if child >= 0 {
+				step.Field = heap.LabelClass
+				for e := g.outOff[i]; e < g.outOff[i+1]; e++ {
+					if g.outNode[e] == child && !g.edgeWeakOut(e) {
+						step.Field = heap.Label(g.labels, g.outLabel[e])
+						break
+					}
+				}
+			}
+			if from[i] == isRoot {
+				step.IsRoot, step.RootType = true, g.RootType(g.ids[i])
+				path = append(path, step)
+				break
+			}
+			path = append(path, step)
+		}
+		slices.Reverse(path)
+		paths[k] = path
+	}
+	return paths
 }
 
 // normalizeName converts internal JVM names (java/lang/String) to the dotted

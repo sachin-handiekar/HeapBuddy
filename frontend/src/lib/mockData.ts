@@ -445,6 +445,7 @@ export interface GcRootStep {
   className: string;   // FQCN
   kind: "gc-root" | "field" | "array-element" | "thread-local" | "static" | "object";
   detail?: string;     // e.g. ".cache", "[42]"
+  identityHash?: string;
 }
 
 export interface LeakSuspectDetail extends LeakSuspect {
@@ -502,6 +503,188 @@ export const mockLeakDetails: LeakSuspectDetail[] = [
       "Intern frequently-repeated strings or use a shared constants object. Consider -XX:+UseStringDeduplication.",
   },
 ];
+
+/* ============================================================
+ * Threads and class loaders
+ * ============================================================ */
+
+export interface LocalVariable {
+  id: string;
+  className: string;
+  retainedBytes: number;
+}
+
+export interface StackFrame {
+  className: string;
+  method: string;
+  source: string; // file name, or ""
+  line: number; // <= 0: unknown (-1), compiled (-2) or native (-3) method
+  locals: LocalVariable[];
+}
+
+export interface ThreadEntry {
+  id: string;
+  name: string;
+  className: string;
+  retainedBytes: number;
+  percentOfHeap: number;
+  frames: StackFrame[]; // innermost first
+  locals: LocalVariable[]; // references of its stack outside any known frame
+}
+
+export interface ThreadsView {
+  total: number;
+  threads: ThreadEntry[];
+}
+
+export interface ClassLoaderEntry {
+  id: string; // "" for the bootstrap loader
+  className: string;
+  name: string;
+  parentId: string;
+  classes: number;
+  instances: number;
+  instanceBytes: number;
+  retainedBytes: number;
+  percentOfHeap: number;
+  duplicateClasses: number;
+  siblings: number;
+  state: string;
+  leak: "" | "stopped" | "duplicate";
+  path: GcRootStep[]; // what keeps it loaded, if it looks leaked
+}
+
+export interface ClassLoadersView {
+  total: number;
+  leaked: number;
+  loaders: ClassLoaderEntry[];
+}
+
+export const mockThreads: ThreadsView = {
+  total: 2,
+  threads: [
+    {
+      id: "0x7a3d2000",
+      name: "http-nio-8080-exec-3",
+      className: "java.lang.Thread",
+      retainedBytes: 18_874_368,
+      percentOfHeap: 1.5,
+      frames: [
+        {
+          className: "java.io.FileOutputStream",
+          method: "writeBytes",
+          source: "FileOutputStream.java",
+          line: -3,
+          locals: [],
+        },
+        {
+          className: "com.myapp.report.CsvExporter",
+          method: "export",
+          source: "CsvExporter.java",
+          line: 88,
+          locals: [
+            { id: "0x7a3d2100", className: "java.util.ArrayList", retainedBytes: 17_825_792 },
+            { id: "0x7a3d2200", className: "byte[]", retainedBytes: 1_048_576 },
+          ],
+        },
+      ],
+      locals: [],
+    },
+    {
+      id: "0x7a3d3000",
+      name: "scheduler-1",
+      className: "java.lang.Thread",
+      retainedBytes: 2_048,
+      percentOfHeap: 0,
+      frames: [
+        {
+          className: "jdk.internal.misc.Unsafe",
+          method: "park",
+          source: "Unsafe.java",
+          line: -3,
+          locals: [],
+        },
+      ],
+      locals: [],
+    },
+  ],
+};
+
+export const mockClassLoaders: ClassLoadersView = {
+  total: 3,
+  leaked: 1,
+  loaders: [
+    {
+      id: "0x5c001000",
+      className: "org.apache.catalina.loader.ParallelWebappClassLoader",
+      name: "",
+      parentId: "0x5c000100",
+      classes: 4_812,
+      instances: 90_211,
+      instanceBytes: 7_340_032,
+      retainedBytes: 58_720_256,
+      percentOfHeap: 4.7,
+      duplicateClasses: 4_812,
+      siblings: 1,
+      state: "DESTROYED",
+      leak: "stopped",
+      path: [
+        { label: "GC root: thread", className: "java.lang.Thread", kind: "gc-root" },
+        {
+          label: "Field",
+          className: "java.lang.ThreadLocal$ThreadLocalMap",
+          kind: "field",
+          detail: ".threadLocals",
+        },
+        { label: "Field", className: "com.myapp.web.RequestContext", kind: "field", detail: ".value" },
+        {
+          label: "Its class",
+          className: "com.myapp.web.RequestContext",
+          kind: "object",
+          detail: "<class>",
+        },
+        {
+          label: "Its class loader",
+          className: "org.apache.catalina.loader.ParallelWebappClassLoader",
+          kind: "object",
+          detail: "<class loader>",
+        },
+      ],
+    },
+    {
+      id: "0x5c002000",
+      className: "org.apache.catalina.loader.ParallelWebappClassLoader",
+      name: "",
+      parentId: "0x5c000100",
+      classes: 5_120,
+      instances: 412_008,
+      instanceBytes: 31_457_280,
+      retainedBytes: 471_859_200,
+      percentOfHeap: 37.5,
+      duplicateClasses: 4_812,
+      siblings: 1,
+      state: "STARTED",
+      leak: "",
+      path: [],
+    },
+    {
+      id: "",
+      className: "<bootstrap>",
+      name: "",
+      parentId: "",
+      classes: 2_304,
+      instances: 6_100_230,
+      instanceBytes: 734_003_200,
+      retainedBytes: 0,
+      percentOfHeap: 0,
+      duplicateClasses: 0,
+      siblings: 0,
+      state: "",
+      leak: "",
+      path: [],
+    },
+  ],
+};
 
 /* ============================================================
  * Object Inspector data

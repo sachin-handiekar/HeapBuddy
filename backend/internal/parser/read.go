@@ -152,6 +152,7 @@ func (p *HProfParser) Parse() (stats *HeapStats, err error) {
 		}
 		// Release the parse-time state; it is no longer needed.
 		p.heap, p.classFields, p.shapes, p.lastShape, p.pending = nil, nil, nil, nil, nil
+		p.classSerials, p.frames, p.traces, p.threads, p.locals = nil, nil, nil, nil, nil
 	}()
 
 	p.stats = &HeapStats{
@@ -162,6 +163,9 @@ func (p *HProfParser) Parse() (stats *HeapStats, err error) {
 		GCRoots:      p.heap.Heap().GCRoots,
 	}
 	p.classFields = make(map[uint64][]hprofField)
+	p.classSerials = make(map[uint32]uint64)
+	p.frames = make(map[uint64]stackFrame)
+	p.traces = make(map[uint32][]uint64)
 	p.shapes = make(map[uint64]*classShape)
 
 	if err := p.parseHeader(); err != nil {
@@ -200,13 +204,18 @@ func (p *HProfParser) Parse() (stats *HeapStats, err error) {
 				p.stats.StringBytes += int64(len(s))
 			}
 		case HProfRecordType_LOAD_CLASS:
-			r.u4() // class serial number
+			serial := r.u4()
 			classID := r.id()
 			r.u4() // stack trace serial number
 			nameID := r.id()
 			if r.err == nil {
+				p.classSerials[serial] = classID
 				p.loadClass(classID, p.stats.StringMap[nameID])
 			}
+		case HProfRecordType_STACK_FRAME:
+			p.parseStackFrame(r)
+		case HProfRecordType_STACK_TRACE:
+			p.parseStackTrace(r)
 		case HProfRecordType_HEAP_DUMP, HProfRecordType_HEAP_DUMP_SEGMENT:
 			// A classic single HEAP_DUMP (0x0C) record and a HEAP_DUMP_SEGMENT
 			// (0x1C) carry the same sub-records.

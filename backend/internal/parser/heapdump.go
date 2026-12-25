@@ -40,17 +40,28 @@ func (p *HProfParser) parseHeapDump(r *recordReader) {
 				return
 			}
 			id := r.id()
-			r.skip(int64(trailing))
+			switch tag {
+			case HProfGCTag_ROOT_THREAD_OBJ:
+				t := threadRoot{id: id, serial: r.u4(), trace: r.u4()}
+				if r.err == nil {
+					p.threads = append(p.threads, t)
+				}
+			case HProfGCTag_ROOT_JAVA_FRAME, HProfGCTag_ROOT_JNI_LOCAL:
+				l := localRoot{id: id, thread: r.u4(), frame: int32(r.u4()), label: name}
+				if r.err == nil {
+					// Not a root of its own, but held by its thread: see addThreads.
+					p.locals = append(p.locals, l)
+					p.stats.GCRootCount++
+				}
+				continue
+			default:
+				r.skip(int64(trailing))
+			}
 			if r.err != nil {
 				return
 			}
 			p.stats.GCRootCount++
-			if _, seen := p.stats.GCRoots[id]; !seen {
-				p.stats.GCRoots[id] = name
-			}
-			if tag == HProfGCTag_ROOT_THREAD_OBJ {
-				p.stats.ThreadRoots = append(p.stats.ThreadRoots, id)
-			}
+			p.addRoot(id, name)
 		}
 	}
 }
@@ -100,9 +111,11 @@ func (p *HProfParser) parseClassDump(r *recordReader) {
 	r.u4() // stack trace serial number
 	superID := r.id()
 	loaderID := r.id()
-	// Signers, protection domain, two reserved ids, and the instance size. The
-	// last is not used: JVMs disagree on whether it is the in-memory size.
-	r.skip(int64(4*p.identifierSize) + 4)
+	signersID := r.id()
+	domainID := r.id()
+	// Two reserved ids and the instance size, which is not used: JVMs disagree on
+	// whether it is the in-memory size.
+	r.skip(int64(2*p.identifierSize) + 4)
 
 	for n := r.u2(); n > 0 && r.err == nil; n-- { // constant pool
 		r.u2()
@@ -144,11 +157,21 @@ func (p *HProfParser) parseClassDump(r *recordReader) {
 	ci.LoaderClass = loaderID
 	delete(p.shapes, classID)
 	p.lastShape = nil
-	if n := p.heap.NextEdge() - firstStatic; n > 0 {
-		p.heap.Node(heap.Node{ // size 0: the class's own memory isn't counted
-			ID: classID, Kind: heap.Static, Class: p.heap.Class(classID), First: firstStatic, Edges: uint32(n),
-		})
+	for _, e := range [...]struct {
+		target uint64
+		label  string
+	}{
+		{loaderID, heap.LabelLoader}, {superID, heap.LabelSuperclass},
+		{signersID, heap.LabelSigners}, {domainID, heap.LabelProtectionDomain},
+	} {
+		if e.target != 0 {
+			p.heap.Edge(e.target, p.heap.Label(e.label))
+		}
 	}
+	p.heap.Node(heap.Node{ // size 0: the class's own memory isn't counted
+		ID: classID, Kind: heap.Static, Class: p.heap.Class(classID),
+		First: firstStatic, Edges: uint32(p.heap.NextEdge() - firstStatic),
+	})
 }
 
 func (p *HProfParser) skipValue(r *recordReader) { p.skipTyped(r, HProfValueType(r.u1())) }
@@ -425,13 +448,16 @@ func (p *HProfParser) finish() error {
 		p.warnf("%d objects belong to classes missing from the dump; their references could not be followed.", incomplete)
 	}
 
+	threads := p.addThreads()
+	p.addDefinedClasses()
 	s.Layout = p.detectLayout()
 	h, err := p.heap.Finish()
 	if err != nil {
 		return err
 	}
 	h.Layout = s.Layout
-	h.Threads = s.ThreadRoots
+	h.Threads = threads
+	p.addImplicitRoots(h)
 	s.Heap = h
 	p.computeSizes(h)
 	p.findJVMVersion(h)
@@ -461,7 +487,7 @@ func (p *HProfParser) computeSizes(h *heap.Heap) {
 		n := &h.Nodes[i]
 		ci := classes[n.Class]
 		switch n.Kind {
-		case heap.Static:
+		case heap.Static, heap.Extra:
 			continue
 		case heap.Instance:
 			n.Size = s.Layout.InstanceSize(n.Size-refs[n.Class]*int64(p.identifierSize), refs[n.Class])

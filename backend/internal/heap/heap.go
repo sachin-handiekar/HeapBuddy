@@ -20,8 +20,9 @@ type Kind = uint8
 const (
 	Instance  Kind = iota // a regular instance
 	Array                 // an object array
-	Static                // a synthetic node holding a class's static fields
+	Static                // a class: its static fields, loader and superclass
 	Primitive             // a primitive array
+	Extra                 // not an object: further edges of the node with the same id
 )
 
 // Node flags.
@@ -60,7 +61,7 @@ type Heap struct {
 	ClassIDs []uint64 // class index -> class id
 	Classes  map[uint64]*types.ClassInfo
 	GCRoots  map[uint64]string // object id -> root type
-	Threads  []uint64          // live java.lang.Thread objects
+	Threads  []Thread
 	Layout   types.HeapLayout
 
 	// Strings gives String values directly, for heaps built without backing
@@ -76,6 +77,36 @@ type Heap struct {
 
 	arena *offheap.Arena
 }
+
+// Thread is a live thread and its stack at the time of the dump.
+type Thread struct {
+	ID     uint64   // its java.lang.Thread object
+	Frames []Frame  // innermost first
+	Locals []uint64 // local references that belong to no known frame
+}
+
+// Frame is one stack frame.
+type Frame struct {
+	ClassName string // dotted
+	Method    string
+	Source    string // file name, or ""
+	Line      int32  // <= 0: unknown (-1), compiled (-2) or native (-3) method
+	Locals    []uint64
+}
+
+// Labels of the edges that aren't fields.
+const (
+	LabelClass            = "<class>"
+	LabelLoader           = "<class loader>"
+	LabelSuperclass       = "<superclass>"
+	LabelDefines          = "<defined class>" // from a loader to its classes
+	LabelSigners          = "<signers>"
+	LabelProtectionDomain = "<protection domain>"
+	LabelLocal            = "<local variable>"
+)
+
+// LabelLocalIn labels the edge from a thread to a local variable.
+func LabelLocalIn(f *Frame) string { return "<local in " + f.ClassName + "." + f.Method + ">" }
 
 // Arena returns a new arena with the heap's storage settings.
 func (h *Heap) Arena() *offheap.Arena { return h.arena.Scope() }
@@ -273,7 +304,12 @@ func (b *Builder) Finish() (*Heap, error) {
 	})
 	n := 0
 	for i := range h.Nodes {
-		if n > 0 && h.Nodes[i].ID == h.Nodes[n-1].ID && h.Nodes[i].Kind == h.Nodes[n-1].Kind {
+		sameID := n > 0 && h.Nodes[i].ID == h.Nodes[n-1].ID
+		if h.Nodes[i].Kind == Extra {
+			if !sameID {
+				continue // its object is missing from the dump
+			}
+		} else if sameID && h.Nodes[i].Kind == h.Nodes[n-1].Kind {
 			n--
 		}
 		if n != i { // don't dirty pages for nothing

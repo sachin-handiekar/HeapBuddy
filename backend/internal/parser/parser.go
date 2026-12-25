@@ -154,14 +154,19 @@ type HProfParser struct {
 	debug          bool
 
 	// Parse-time scratch state, released once parsing completes.
-	classFields map[uint64][]hprofField // class id -> its own (declared) instance fields, in dump order
-	shapes      map[uint64]*classShape  // class id -> flattened fields, once the whole hierarchy is known
-	lastClass   uint64                  // the class last looked up in shapes,
-	lastShape   *classShape             // and its shape
-	pending     []pendingInstance       // instances that preceded their class dump
-	heap        *heap.Builder
-	layouts     layoutProbe
-	hashSeed    maphash.Seed
+	classFields  map[uint64][]hprofField // class id -> its own (declared) instance fields, in dump order
+	shapes       map[uint64]*classShape  // class id -> flattened fields, once the whole hierarchy is known
+	lastClass    uint64                  // the class last looked up in shapes,
+	lastShape    *classShape             // and its shape
+	classSerials map[uint32]uint64       // LOAD_CLASS serial number -> class id
+	frames       map[uint64]stackFrame   // STACK_FRAME records
+	traces       map[uint32][]uint64     // STACK_TRACE serial number -> frame ids, innermost first
+	threads      []threadRoot
+	locals       []localRoot
+	pending      []pendingInstance // instances that preceded their class dump
+	heap         *heap.Builder
+	layouts      layoutProbe
+	hashSeed     maphash.Seed
 
 	// scratch is a reusable buffer for streaming large payloads.
 	scratch []byte
