@@ -20,7 +20,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     root.classList.toggle("dark", theme === "dark");
     try {
       localStorage.setItem("heapbuddy-theme", theme);
-    } catch {}
+    } catch {
+      // Storage can be blocked; the theme then lasts until the page is closed.
+    }
   }, [theme]);
 
   return (
