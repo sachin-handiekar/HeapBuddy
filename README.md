@@ -444,6 +444,12 @@ much, and what leak suspects, threads and class loaders retain is given as a sha
 of the live heap. Class totals and waste cover the whole heap. For a truncated or
 damaged dump no garbage is reported, since the GC roots may be what is missing.
 
+A leak suspect is one object that retains at least 10% of the live heap, or many
+objects of one class that together retain 20%, plus 2 MB in either case. The 2 MB
+allow for what a JVM and a framework hold in any healthy process. In a small heap,
+one object that retains a third of it is a suspect whatever its size. A suspect is
+where the memory is, not proof of a leak: a compiler at work holds a lot too.
+
 ## Large dumps
 
 HeapBuddy does not need RAM in proportion to the dump. Its tables are kept in

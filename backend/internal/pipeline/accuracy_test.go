@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -159,6 +160,43 @@ func TestHealthyHeapHasNoSuspects(t *testing.T) {
 	}
 	if s := analyzeDump(t, b).Report.LeakSuspects; len(s) != 0 {
 		t.Errorf("suspects = %+v, want none", s)
+	}
+}
+
+// TestSuspectSize: what counts as large depends on the size of the heap. The
+// sizes are those seen in real dumps, of leaks and of healthy processes.
+func TestSuspectSize(t *testing.T) {
+	const kb, mb = 1 << 10, 1 << 20
+	for _, c := range []struct {
+		name         string
+		owners, each int // objects of class app/Owner, and what each holds
+		rest         int // held by other objects, of a class each
+		want         bool
+	}{
+		{"JVM strings in a tiny heap", 500, kb, 700 * kb, false},
+		{"framework in a small heap", 1, 1300 * kb, 9 * mb, false},
+		{"leak in a tiny heap", 1, 1500 * kb, mb, true},
+		{"leak in a small heap", 1, 5 * mb, 9 * mb, true},
+		{"many leaked objects", 600, 10 * kb, 8 * mb, true},
+		{"large owner in a larger heap", 1, 6 * mb, 32 * mb, true},
+		{"modest owner in a larger heap", 1, 3 * mb, 32 * mb, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := jdk()
+			b.Class("app/Owner", "java/lang/Object", ref("data"))
+			for i := 0; i < c.owners; i++ {
+				thread(b, b.Instance("app/Owner", b.Bytes(make([]byte, c.each))))
+			}
+			for i := 0; i < 32; i++ {
+				name := fmt.Sprint("app/Other", i)
+				b.Class(name, "java/lang/Object", ref("data"))
+				thread(b, b.Instance(name, b.Bytes(make([]byte, c.rest/32))))
+			}
+			s := analyzeDump(t, b).Report.LeakSuspects
+			if got := len(s) == 1 && s[0].ClassName == "app.Owner" && s[0].Count == c.owners; got != c.want || !c.want && len(s) > 0 {
+				t.Errorf("suspects = %+v, want app.Owner: %v", s, c.want)
+			}
+		})
 	}
 }
 

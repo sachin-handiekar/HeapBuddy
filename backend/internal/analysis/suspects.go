@@ -16,6 +16,15 @@ const (
 	groupThresholdPercent = 20.0
 	maxLeakSuspects       = 8
 
+	// baselineBytes is added to both thresholds. It allows for what a JVM and a
+	// framework hold in any healthy process (half a megabyte of preloaded strings,
+	// an application context), which is a large share of a small heap.
+	baselineBytes = 2 << 20
+
+	// dominantPercent is the share of the heap that makes a single owner a suspect
+	// whatever its size, so that a leak shows up in a small heap too.
+	dominantPercent = 100.0 / 3
+
 	// accumulationShare is how much of its parent's retained size a child must
 	// hold for the search for the accumulation point to continue into it.
 	accumulationShare = 0.7
@@ -27,6 +36,8 @@ const (
 //   - a single object retaining at least leakThresholdPercent of the heap, or
 //   - many objects of one class, none a suspect alone, that together retain at
 //     least groupThresholdPercent (for example thousands of leaked sessions).
+//
+// In a small heap it takes more than that; see baselineBytes and dominantPercent.
 //
 // A class with many instances is not in itself suspicious: byte[] tops most
 // healthy heaps, but it is the owners of the arrays that explain why. The same
@@ -81,9 +92,11 @@ func (dt *DominatorTree) LeakSuspects(loaders []types.ClassLoaderInfo) []types.L
 					s := dt.suspect(node, 1, dt.retained[node])
 					s.IsLoader, s.Path = true, l.Path
 					out = append(out, s)
-				} else {
-					out = append(out, dt.suspect(i, 1, dt.retained[i]))
+					continue
 				}
+			}
+			if dt.exceeds(dt.retained[i], leakThresholdPercent) || percentOf(dt.retained[i], dt.totalHeap) >= dominantPercent {
+				out = append(out, dt.suspect(i, 1, dt.retained[i]))
 				continue
 			}
 			if dt.g.kinds[i-1] == heap.Static {
@@ -104,7 +117,7 @@ func (dt *DominatorTree) LeakSuspects(loaders []types.ClassLoaderInfo) []types.L
 	}
 	examine(dt.childrenAt(0))
 	for _, g := range groups {
-		if g.count > 1 && percentOf(g.retained, dt.totalHeap) >= groupThresholdPercent {
+		if g.count > 1 && dt.exceeds(g.retained, groupThresholdPercent) {
 			out = append(out, dt.suspect(g.largest, g.count, g.retained))
 		}
 	}
@@ -118,6 +131,11 @@ func (dt *DominatorTree) LeakSuspects(loaders []types.ClassLoaderInfo) []types.L
 		out = out[:maxLeakSuspects]
 	}
 	return out
+}
+
+// exceeds tells whether bytes is at least percent of the heap plus the baseline.
+func (dt *DominatorTree) exceeds(bytes int64, percent float64) bool {
+	return percentOf(bytes-baselineBytes, dt.totalHeap) >= percent
 }
 
 // mainChild returns the child holding most of what i retains, or 0 if the memory
