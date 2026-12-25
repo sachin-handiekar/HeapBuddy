@@ -34,7 +34,10 @@ make lint       # golangci-lint run
 make cover      # coverage.html report
 ```
 
-Sample heap dumps for manual testing live in `sample-hprof/`.
+Sample heap dumps for tests and manual testing live in `backend/sample-hprof/`. They
+come from the Java programs in its `src/` folder; `generate.sh` there rebuilds them.
+Never commit a dump of a real application or a dump made any other way: dumps contain
+user names, paths, environment variables and application data.
 
 ## Making Changes
 
