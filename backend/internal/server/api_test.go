@@ -597,3 +597,36 @@ func TestAPIThreadsAndClassLoaders(t *testing.T) {
 		t.Errorf("class loaders = %+v", loaders)
 	}
 }
+
+// TestAPICompare compares two reports of the same dump, and a missing one.
+func TestAPICompare(t *testing.T) {
+	handler := New().Handler()
+	var ids [2]string
+	for i := range ids {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, newAPIUploadRequest(t, sampleDump))
+		var result api.AnalyzeResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = result.ID
+	}
+	var c api.Comparison
+	getJSON(t, handler, "/api/reports/"+ids[1]+"/compare/"+ids[0], &c)
+	if c.Base.ID != ids[0] || c.Current.ID != ids[1] {
+		t.Errorf("compared %s with %s, want %s with %s", c.Base.ID, c.Current.ID, ids[0], ids[1])
+	}
+	if want := c.Base.HeapUsedBytes - c.Base.UnreachableBytes; c.BaseBytes != want || c.CurrentBytes != want {
+		t.Errorf("live bytes = %d and %d, want %d", c.BaseBytes, c.CurrentBytes, want)
+	}
+	if c.Owners == nil || c.Classes == nil || c.Notes == nil || len(c.Owners)+len(c.Classes)+len(c.Notes) != 0 {
+		t.Errorf("a dump differs from itself: %+v", c)
+	}
+	for _, path := range []string{"/api/reports/" + ids[0] + "/compare/none", "/api/reports/none/compare/" + ids[0]} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, rec.Code)
+		}
+	}
+}

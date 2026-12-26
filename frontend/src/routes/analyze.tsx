@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
   Check,
@@ -21,15 +22,20 @@ import { Progress } from "@/components/ui/progress";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   analyze,
+  api,
   ANALYZE_STAGES,
   AnalyzeError,
   formatBytes,
+  formatDateTime,
   isAcceptedFilename,
   type AnalyzeProgress,
   type AnalyzeSource,
 } from "@/lib/api";
 
 export const Route = createFileRoute("/analyze")({
+  // compareTo is a report to compare the new dump with.
+  validateSearch: (search: Record<string, unknown>): { compareTo?: string } =>
+    typeof search.compareTo === "string" ? { compareTo: search.compareTo } : {},
   head: () => ({
     meta: [
       { title: "Analyze a heap dump — HeapBuddy" },
@@ -47,6 +53,13 @@ type Method = "file" | "path" | "url";
 
 function AnalyzePage() {
   const navigate = useNavigate();
+  const { compareTo } = Route.useSearch();
+  const { data: other, error: otherError } = useQuery({
+    queryKey: ["summary", compareTo],
+    queryFn: () => api.getReportSummary(compareTo!),
+    enabled: !!compareTo,
+    retry: false,
+  });
   const [method, setMethod] = useState<Method>("file");
   const [file, setFile] = useState<File | null>(null);
   const [path, setPath] = useState("");
@@ -57,6 +70,7 @@ function AnalyzePage() {
 
   const canSubmit =
     !busy &&
+    (!compareTo || other) &&
     ((method === "file" && file) ||
       (method === "path" && path.trim().length > 0) ||
       (method === "url" && /^https?:\/\//i.test(url.trim())));
@@ -72,7 +86,17 @@ function AnalyzePage() {
 
     try {
       const { id } = await analyze(source, setProgress);
-      navigate({ to: "/report/$id", params: { id } });
+      if (!compareTo || !other) {
+        navigate({ to: "/report/$id", params: { id } });
+        return;
+      }
+      // Compare in the order in which the dumps were taken, not analyzed.
+      const added = await api.getReportSummary(id);
+      const older = Date.parse(added.createdAt) < Date.parse(other.createdAt);
+      navigate({
+        to: "/compare/$base/$current",
+        params: older ? { base: id, current: compareTo } : { base: compareTo, current: id },
+      });
     } catch (err) {
       const message =
         err instanceof AnalyzeError
@@ -84,7 +108,7 @@ function AnalyzePage() {
       setBusy(false);
       setProgress(null);
     }
-  }, [method, file, path, url, navigate]);
+  }, [method, file, path, url, navigate, compareTo, other]);
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -95,12 +119,25 @@ function AnalyzePage() {
             Analyze
           </div>
           <h1 className="text-balance text-3xl font-semibold tracking-tight sm:text-4xl">
-            Provide a heap dump to analyze.
+            {compareTo ? "Choose a dump to compare with." : "Provide a heap dump to analyze."}
           </h1>
           <p className="mt-3 text-pretty text-sm leading-relaxed text-muted-foreground sm:text-base">
             HeapBuddy accepts <span className="font-mono text-foreground/90">.hprof</span> dumps from Java and Android,
             as well as compressed archives.
           </p>
+          {other && (
+            <p className="mt-3 text-sm">
+              It will be compared with <span className="font-mono">{other.filename}</span>, taken{" "}
+              {formatDateTime(other.createdAt)}. Use an earlier or later dump of the same application.
+            </p>
+          )}
+          {otherError && (
+            <Alert variant="destructive" className="mt-4">
+              <AlertCircle className="h-4 w-4" />
+              <AlertTitle>Can't compare with that report</AlertTitle>
+              <AlertDescription>{otherError.message}</AlertDescription>
+            </Alert>
+          )}
         </div>
 
         <div className="rounded-xl border border-border bg-card shadow-sm">
@@ -215,7 +252,7 @@ function AnalyzePage() {
           </Button>
         </div>
 
-        <SampleReports disabled={busy} />
+        {!compareTo && <SampleReports disabled={busy} />}
       </main>
     </div>
   );
