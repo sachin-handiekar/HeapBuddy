@@ -145,7 +145,7 @@ jobs:
         run: go vet ./...
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v10
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
           # Pinned (not "latest") so a new golangci-lint release can't fail CI by
           # flagging previously-accepted code. Bump deliberately.
