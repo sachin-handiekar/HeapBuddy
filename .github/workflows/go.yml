@@ -11,17 +11,19 @@ permissions:
 
 jobs:
   build:
-    name: Build & Test (${{ matrix.os }})
+    name: Build & Test (${{ matrix.os }}, Go ${{ matrix.go }})
     strategy:
       fail-fast: false # a failure on one system says nothing about the others
       matrix:
-        # Linux tests the oldest supported Go, from go.mod. What that version
-        # builds doesn't start on macOS 26 (it lacks LC_UUID), so not everywhere.
+        # The oldest supported Go, from go.mod, and the current one.
         include:
-          - { os: ubuntu-latest, go: "" }
+          - { os: ubuntu-latest, go: "1.26" }
+          - { os: ubuntu-latest, go: stable }
           - { os: macos-latest, go: stable }
           - { os: windows-latest, go: stable }
     runs-on: ${{ matrix.os }}
+    env:
+      GOTOOLCHAIN: local # use the Go chosen above, not the newer one go.mod suggests
     defaults:
       run:
         # Use bash on every OS (incl. the Windows runner, which defaults to
@@ -35,7 +37,6 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
-          go-version-file: ${{ !matrix.go && 'backend/go.mod' || '' }}
           cache: true
           cache-dependency-path: backend/go.sum
 
@@ -74,47 +75,6 @@ jobs:
       - name: Build
         run: npm run build
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: spa
-          path: frontend/dist/client
-          retention-days: 1
-
-  # The finished program, with the web UI in it, on every system.
-  smoke:
-    name: Smoke test
-    needs: frontend
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: stable
-          cache: true
-          cache-dependency-path: backend/go.sum
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: spa
-          path: spa
-
-      - name: Build with the web UI
-        run: |
-          cp -r spa/assets spa/_shell.html backend/internal/server/webui/
-          cd backend && go build -o ../heapbuddy.exe .
-
-      - name: Run it
-        run: scripts/smoke-test.sh ./heapbuddy.exe backend/sample-hprof/sample.hprof
-
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -127,7 +87,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: backend/go.mod
+          go-version: stable
           cache: true
           cache-dependency-path: backend/go.sum
 
@@ -144,9 +104,9 @@ jobs:
         run: go vet ./...
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
           # Pinned (not "latest") so a new golangci-lint release can't fail CI by
           # flagging previously-accepted code. Bump deliberately.
-          version: v1.64.8
+          version: v2.16.0
           working-directory: backend

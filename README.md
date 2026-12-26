@@ -12,7 +12,7 @@ Ships as a single binary, a Docker image, and a CLI.
 [![CI](https://github.com/sachin-handiekar/heapbuddy/actions/workflows/go.yml/badge.svg)](https://github.com/sachin-handiekar/heapbuddy/actions/workflows/go.yml)
 [![Release](https://img.shields.io/github/v/release/sachin-handiekar/heapbuddy?sort=semver&label=release)](https://github.com/sachin-handiekar/heapbuddy/releases)
 [![Container](https://img.shields.io/badge/ghcr.io-heapbuddy-2496ED?logo=docker&logoColor=white)](https://github.com/sachin-handiekar/heapbuddy/pkgs/container/heapbuddy)
-[![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 </div>
@@ -111,8 +111,21 @@ them is opened.
 
 ### Prerequisites
 
-- **Go 1.22+** (backend); on macOS 26, a current version
+- **Go 1.26+** (backend)
 - **Node 18+** with npm (or **bun**) — only needed to build/run the frontend
+
+### Download
+
+Get the archive for your system from the
+[latest release](https://github.com/sachin-handiekar/heapbuddy/releases/latest):
+Linux (x86-64, ARM), macOS (Apple silicon, Intel) or Windows (x86-64). Unpack it
+and run `heapbuddy serve`. It needs nothing else installed.
+
+`SHA256SUMS` lists the checksums; check a download with
+`sha256sum --ignore-missing -c SHA256SUMS` (`shasum -a 256` on macOS).
+
+The programs are not signed. macOS blocks one downloaded with a browser until you
+run `xattr -d com.apple.quarantine heapbuddy`; Windows shows a warning first.
 
 ### Option A — single binary (UI + API on one port)
 
