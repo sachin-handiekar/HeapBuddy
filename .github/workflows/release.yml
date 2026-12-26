@@ -77,8 +77,9 @@ jobs:
         run: |
           for p in $PLATFORMS; do
             mkdir "$p"
+            # Git's shell on Windows has no unzip.
             case $p in
-              windows*) unzip -q dist/*_"$p".zip -d "$p"; bin=heapbuddy.exe ;;
+              windows*) powershell -Command "Expand-Archive dist/*_$p.zip $p"; bin=heapbuddy.exe ;;
               *) tar -xzf dist/*_"$p".tar.gz -C "$p"; bin=heapbuddy ;;
             esac
             "$p/$bin" --version
