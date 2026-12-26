@@ -14,7 +14,8 @@ or by opening a confidential issue with the maintainers.
 
 ### Prerequisites
 
-- Go **1.21** or higher (CI reads the version from `go.mod`)
+- Go **1.22** or higher; on macOS 26, a current version, since what 1.22 builds
+  doesn't start there
 - `git`
 - Optional: [`golangci-lint`](https://golangci-lint.run/) for local linting
 
@@ -60,7 +61,9 @@ user names, paths, environment variables and application data.
 
 - Keep PRs small and focused on a single concern.
 - Fill out the PR template and link any related issues (`Fixes #123`).
-- All CI checks (build, test, gofmt, vet, golangci-lint) must be green.
+- All CI checks must be green: build and test on Linux, macOS and Windows, gofmt,
+  vet, golangci-lint, the frontend's type check, lint and build, and a
+  [smoke test](scripts/smoke-test.sh) of the finished program on each system.
 - A maintainer will review; please respond to feedback and keep the branch up to date with
   `main`.
 

@@ -11,11 +11,16 @@ permissions:
 
 jobs:
   build:
-    name: Build & Test
+    name: Build & Test (${{ matrix.os }})
     strategy:
+      fail-fast: false # a failure on one system says nothing about the others
       matrix:
-        # Linux-only for now; re-add windows-latest / macos-latest when needed.
-        os: [ubuntu-latest]
+        # Linux tests the oldest supported Go, from go.mod. What that version
+        # builds doesn't start on macOS 26 (it lacks LC_UUID), so not everywhere.
+        include:
+          - { os: ubuntu-latest, go: "" }
+          - { os: macos-latest, go: stable }
+          - { os: windows-latest, go: stable }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -29,7 +34,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: backend/go.mod
+          go-version: ${{ matrix.go }}
+          go-version-file: ${{ !matrix.go && 'backend/go.mod' || '' }}
           cache: true
           cache-dependency-path: backend/go.sum
 
@@ -37,7 +43,77 @@ jobs:
         run: go build -v ./...
 
       - name: Test
-        run: go test -race -count=1 -timeout 120s -coverprofile=coverage.txt ./...
+        run: go test -race -count=1 -timeout 300s -coverprofile=coverage.txt ./...
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Lint
+        # Formatting is not checked yet: most files predate the prettier setup.
+        run: |
+          npx eslint . --rule 'prettier/prettier: off'
+
+      - name: Build
+        run: npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spa
+          path: frontend/dist/client
+          retention-days: 1
+
+  # The finished program, with the web UI in it, on every system.
+  smoke:
+    name: Smoke test
+    needs: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: spa
+          path: spa
+
+      - name: Build with the web UI
+        run: |
+          cp -r spa/assets spa/_shell.html backend/internal/server/webui/
+          cd backend && go build -o ../heapbuddy.exe .
+
+      - name: Run it
+        run: scripts/smoke-test.sh ./heapbuddy.exe backend/sample-hprof/sample.hprof
 
   lint:
     name: Lint
