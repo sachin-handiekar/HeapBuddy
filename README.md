@@ -12,7 +12,7 @@ Ships as a single binary, a Docker image, and a CLI.
 [![CI](https://github.com/sachin-handiekar/heapbuddy/actions/workflows/go.yml/badge.svg)](https://github.com/sachin-handiekar/heapbuddy/actions/workflows/go.yml)
 [![Release](https://img.shields.io/github/v/release/sachin-handiekar/heapbuddy?sort=semver&label=release)](https://github.com/sachin-handiekar/heapbuddy/releases)
 [![Container](https://img.shields.io/badge/ghcr.io-heapbuddy-2496ED?logo=docker&logoColor=white)](https://github.com/sachin-handiekar/heapbuddy/pkgs/container/heapbuddy)
-[![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 </div>
@@ -111,7 +111,7 @@ them is opened.
 
 ### Prerequisites
 
-- **Go 1.22+** (backend); on macOS 26, a current version
+- **Go 1.26+** (backend)
 - **Node 18+** with npm (or **bun**) — only needed to build/run the frontend
 
 ### Option A — single binary (UI + API on one port)

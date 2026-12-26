@@ -14,8 +14,7 @@ or by opening a confidential issue with the maintainers.
 
 ### Prerequisites
 
-- Go **1.22** or higher; on macOS 26, a current version, since what 1.22 builds
-  doesn't start there
+- Go **1.26** or higher
 - `git`
 - Optional: [`golangci-lint`](https://golangci-lint.run/) for local linting
 
