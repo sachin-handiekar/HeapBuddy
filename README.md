@@ -114,6 +114,19 @@ them is opened.
 - **Go 1.26+** (backend)
 - **Node 18+** with npm (or **bun**) — only needed to build/run the frontend
 
+### Download
+
+Get the archive for your system from the
+[latest release](https://github.com/sachin-handiekar/heapbuddy/releases/latest):
+Linux (x86-64, ARM), macOS (Apple silicon, Intel) or Windows (x86-64). Unpack it
+and run `heapbuddy serve`. It needs nothing else installed.
+
+`SHA256SUMS` lists the checksums; check a download with
+`sha256sum --ignore-missing -c SHA256SUMS` (`shasum -a 256` on macOS).
+
+The programs are not signed. macOS blocks one downloaded with a browser until you
+run `xattr -d com.apple.quarantine heapbuddy`; Windows shows a warning first.
+
 ### Option A — single binary (UI + API on one port)
 
 ```bash
